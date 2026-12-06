@@ -57,6 +57,27 @@ public partial class TestNodeViewModel : ObservableObject
     public bool IsItem => Kind == NodeKind.Item;
     public string Display => IsItem ? $"{Definition!.Id}  {Definition.Name}" : Title;
 
+    /// <summary>Initial 与 Sleep 分组在主界面右侧栏默认显示，不受勾选隐藏规则限制。</summary>
+    public static bool IsDefaultSidebarGroup(string? title) =>
+        !string.IsNullOrWhiteSpace(title) &&
+        (title.Trim().Equals("Initial", StringComparison.OrdinalIgnoreCase) ||
+         title.Trim().Equals("Sleep", StringComparison.OrdinalIgnoreCase));
+
+    /// <summary>主界面右侧栏是否显示该节点：只显示已勾选的分组与测试项，Initial / Sleep 及循环辅助分组默认显示。</summary>
+    public bool IsVisibleInSidebar => Kind switch
+    {
+        NodeKind.Item => IsCycleAux || IsDefaultSidebarGroup(Parent?.Title) || IsChecked == true,
+        NodeKind.Group => IsCycleAux || IsDefaultSidebarGroup(Title) || IsChecked != false,
+        NodeKind.Category => Children.Any(c => c.IsVisibleInSidebar),
+        _ => true,
+    };
+
+    internal void NotifySidebarVisibilityChanged()
+    {
+        OnPropertyChanged(nameof(IsVisibleInSidebar));
+        Parent?.NotifySidebarVisibilityChanged();
+    }
+
     public bool? IsChecked
     {
         get => _isChecked;
@@ -65,10 +86,12 @@ public partial class TestNodeViewModel : ObservableObject
             // 用户点击三态复选框时，从“选中”切到“不确定”视为取消勾选
             if (!_updating && value is null) value = false;
             if (!SetProperty(ref _isChecked, value)) return;
+            OnPropertyChanged(nameof(IsVisibleInSidebar));
             if (_updating) return;
             if (value is bool b)
                 foreach (var child in Children) child.SetFromParent(b);
             Parent?.RefreshFromChildren();
+            Parent?.NotifySidebarVisibilityChanged();
             CheckedChanged?.Invoke();
         }
     }
@@ -113,6 +136,7 @@ public partial class TestNodeViewModel : ObservableObject
             IsChecked = state;
             _updating = false;
         }
+        OnPropertyChanged(nameof(IsVisibleInSidebar));
     }
 
     public IEnumerable<TestNodeViewModel> Leaves()

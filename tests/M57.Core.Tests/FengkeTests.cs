@@ -116,6 +116,65 @@ public sealed class FengkeTests
     }
 
     [Fact]
+    public void Collector_validation_for_items_skips_unused_collector_and_global_docan_channel()
+    {
+        var profile = ProfileFactory.CreateL243();
+        var project = new TestProject { UseSimulation = false };
+        project.EnsureStations();
+        // 默认配置：FkVciChannel 和 CollectorChannel 同为 FKVCI:0:0 (192.168.201.130 CAN1)
+        var manager = new StationManager(project.Stations);
+        var enabled = manager.Stations.Where(s => s.Config.Enabled).ToList();
+
+        // 1. 原始台架脚本（无 instrument.current、UDS2/UDS3 走 node_required 工位独立通道）不应误报 CAN1 冲突
+        var benchScriptItems = new List<TestItemDefinition>
+        {
+            new()
+            {
+                Id = "CAN.1", Name = "Send CAN", Executor = M57.Core.Scripts.ScriptFormat.CanExecutor,
+            },
+            new()
+            {
+                Id = "UDS.1", Name = "Node UDS", Executor = M57.Core.Scripts.ScriptFormat.UdsExecutor,
+                Params = new System.Text.Json.Nodes.JsonObject { ["node_required"] = true },
+            },
+            new()
+            {
+                Id = "LV.1", Name = "CurrentQ", Executor = M57.Core.Scripts.ScriptFormat.LabViewExecutor,
+                Params = new System.Text.Json.Nodes.JsonObject { ["lv_type"] = "Current_Q" },
+            },
+        };
+        StationManager.ValidateCollector(enabled, profile, project, benchScriptItems);
+
+        // 2. 包含 instrument.current 且产品有电流规范时，会校验采集路数，但无全局 DoCAN 连接步骤时不报 CAN1 冲突
+        profile.Currents.Add(new CurrentSpec { Label = "Normal", Voltage = 14.0, MinmA = 10, MaxmA = 2000 });
+        var currentOnlyItems = new List<TestItemDefinition>
+        {
+            new() { Id = "CUR.1", Name = "Current", Executor = "instrument.current" },
+            benchScriptItems[1],
+        };
+        StationManager.ValidateCollector(enabled, profile, project, currentOnlyItems);
+
+        project.Tooling.CollectorDutChannel = 3;
+        var range = Assert.Throws<TestSetupException>(() =>
+            StationManager.ValidateCollector(enabled, profile, project, currentOnlyItems));
+        Assert.Contains("Station 6", range.Message);
+        project.Tooling.CollectorDutChannel = 0;
+
+        // 3. 同时包含 instrument.current 与需要全局 DoCAN 连接的步骤时，仍应正确拦截 CAN1 冲突
+        var conflictItems = new List<TestItemDefinition>
+        {
+            new() { Id = "CUR.1", Name = "Current", Executor = "instrument.current" },
+            new() { Id = "UDS.2", Name = "Global UDS", Executor = "uds.read_did" },
+        };
+        var clash = Assert.Throws<TestSetupException>(() =>
+            StationManager.ValidateCollector(enabled, profile, project, conflictItems));
+        Assert.Contains("CAN1", clash.Message);
+
+        project.Tooling.FkVciChannel = "FKVCI:0:1";
+        StationManager.ValidateCollector(enabled, profile, project, conflictItems);
+    }
+
+    [Fact]
     public async Task Fengke_doip_connect_honours_cancellation_without_leaking_the_connection()
     {
         var profile = ProfileFactory.Create(ProfileFactory.Core8M);

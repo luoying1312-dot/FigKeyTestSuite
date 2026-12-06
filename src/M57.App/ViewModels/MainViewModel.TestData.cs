@@ -2,6 +2,7 @@ using System.IO;
 using M57.Core.Cycle;
 using M57.Core.Engine;
 using M57.Core.Models;
+using M57.Core.Reports;
 
 namespace M57.App.ViewModels;
 
@@ -60,6 +61,9 @@ public sealed partial class MainViewModel
         var rxId = (uint)(SelectedProfile?.Diag.CanResponseId ?? 0x7D6);
         try
         {
+            var format = string.Equals(Project.Uts?.TestDataLayout, "CcuV17", StringComparison.OrdinalIgnoreCase)
+                ? TestDataFormat.CcuV17
+                : TestDataFormat.Template;
             return new NonCycleLogSession(
                 TestLogDir,
                 DateTime.Now,
@@ -71,12 +75,52 @@ public sealed partial class MainViewModel
                 totalRounds,
                 txId,
                 rxId,
-                CurrentEnvironmentReading);
+                CurrentEnvironmentReading,
+                format,
+                Path.GetFileNameWithoutExtension(sequencePath));
         }
         catch (Exception e)
         {
             Info("WARN", $"Failed to create test data log directory: {e.Message}");
             return null;
+        }
+    }
+
+    // 测试结束后在后台生成的 PDF 文档日志任务（只在 UI 线程上读写）；退出程序前会等它们写完。
+    private readonly List<Task> _pdfExportTasks = new();
+
+    /// <summary>断电并结束“测试中”状态后，在后台生成 PDF 文档日志。</summary>
+    private void StartBackgroundPdfExport(string? logDir)
+    {
+        if (string.IsNullOrWhiteSpace(logDir)) return;
+        _pdfExportTasks.RemoveAll(t => t.IsCompleted);
+        _pdfExportTasks.Add(AutoExportTestLogPdfAsync(logDir));
+    }
+
+    /// <summary>退出前等待后台 PDF 生成完成，最多等 <paramref name="timeout"/>。</summary>
+    private async Task WaitForPdfExportsAsync(TimeSpan timeout)
+    {
+        _pdfExportTasks.RemoveAll(t => t.IsCompleted);
+        if (_pdfExportTasks.Count == 0) return;
+        RunInfoText = M57.App.Localization.Loc.T("App.WaitingPdfLog");
+        var all = Task.WhenAll(_pdfExportTasks.ToArray());
+        if (await Task.WhenAny(all, Task.Delay(timeout)) != all)
+            Info("WARN", $"PDF test log generation did not finish within {timeout.TotalSeconds:0} s before exit; the CSV data is complete.");
+    }
+
+    /// <summary>测试结束后自动将本次日志目录内的 CSV 测试数据表格生成同格式 PDF 文档日志并归类到 PDF_Log 子目录。</summary>
+    private async Task AutoExportTestLogPdfAsync(string? logDir)
+    {
+        if (string.IsNullOrWhiteSpace(logDir) || !Directory.Exists(logDir)) return;
+        try
+        {
+            var files = await Task.Run(() => ReportService.ExportTestLogToPdf(logDir));
+            foreach (var f in files)
+                Info("INFO", "Auto-generated PDF test log: " + f);
+        }
+        catch (Exception e)
+        {
+            Info("WARN", $"Failed to auto-generate PDF test log in {logDir}: {e.Message}");
         }
     }
 }

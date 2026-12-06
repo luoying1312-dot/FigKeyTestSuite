@@ -387,6 +387,7 @@ public static class ConfigStore
             var p = JsonSerializer.Deserialize<ProductProfile>(File.ReadAllText(file), JsonOptions)
                     ?? throw new InvalidDataException($"Invalid product profile: {file}");
             if (string.IsNullOrWhiteSpace(p.Id)) throw new InvalidDataException($"Product profile is missing its id: {file}");
+            ProfileFactory.MigrateLegacyNames(p);
             list.Add(p);
         }
         return list;

@@ -126,9 +126,28 @@ internal sealed record Cmw100Step(string Kind, string Label, string Command, int
             var response = await instrument.QueryAsync(Command, ct).ConfigureAwait(false);
             AddExchange(result, Command, response, clock);
             var fields = response.Split(',', StringSplitOptions.TrimEntries);
-            if (!int.TryParse(fields[0], NumberStyles.Integer, CultureInfo.InvariantCulture, out var reliability) ||
-                (reliability != 0 && reliability != 8))
+            if (!int.TryParse(fields[0], NumberStyles.Integer, CultureInfo.InvariantCulture, out var reliability))
                 throw new IOException($"CMW100 returned an invalid measurement reliability value '{fields[0]}'.");
+            if (reliability != 0 && reliability != 8)
+            {
+                // 仪器已正常应答，只是本次测量不可信。过载 / 欠载 / 触发超时说明产品发射信号有问题（没发、太弱、太强），
+                // 判为测试项 FAIL 并写明原因；其余代码属于仪器或配置问题，仍按仪器错误处理。
+                var reason = ReliabilityText(reliability);
+                if (reliability is 3 or 4 or 6)
+                {
+                    result.Measurements.Add(Measurement.Text(Label,
+                        $"No valid RF measurement: CMW reliability {reliability} = {reason}", "Reliability 0 (OK)", false));
+                    result.JudgeFromMeasurements();
+                    result.Message = $"CMW100 reliability {reliability} ({reason}): " + reliability switch
+                    {
+                        6 => "no RF burst was detected - check that the DUT is transmitting, the RF path / antenna switch and the trigger level.",
+                        4 => "the RF signal is too weak - check the DUT output, RF path loss and expected power setting.",
+                        _ => "the RF signal is too strong - check the expected power setting and attenuation.",
+                    };
+                    return;
+                }
+                throw new IOException($"CMW100 measurement reliability {reliability} ({reason}).");
+            }
             if (Field >= fields.Length || !double.TryParse(fields[Field], NumberStyles.Float, CultureInfo.InvariantCulture, out var value)
                 || !double.IsFinite(value) || Math.Abs(value) >= 9.9e37)
                 throw new IOException($"CMW100 result field {Field} is missing or does not contain a valid measurement.");
@@ -149,6 +168,39 @@ internal sealed record Cmw100Step(string Kind, string Label, string Command, int
         Command.Equals(Cmw100Session.WifiCh155FrequencyCommand, StringComparison.OrdinalIgnoreCase) &&
         item.Params.GetString("src_sheet").Equals(WifiRf1OnSheet, StringComparison.OrdinalIgnoreCase) &&
         item.Params.GetInt("src_row", 0) == 18;
+
+    /// <summary>R&amp;S CMW 测量结果首字段“可靠性指示”的含义（0 = OK）。</summary>
+    internal static string ReliabilityText(int code) => code switch
+    {
+        0 => "OK",
+        1 => "Measurement Timeout",
+        2 => "Capture Buffer Overflow",
+        3 => "Overdriven",
+        4 => "Underdriven",
+        6 => "Trigger Timeout",
+        7 => "Acquisition Error",
+        8 => "Sync Error",
+        9 => "Uncalibrated",
+        15 => "Reference Frequency Error",
+        16 => "RF Not Available",
+        17 => "RF Level not Settled",
+        18 => "RF Frequency not Settled",
+        19 => "Call not Established",
+        20 => "Call Type not Usable",
+        21 => "Call Lost",
+        23 => "Missing Option",
+        24 => "Invalid RF Setting",
+        26 => "Resource Conflict",
+        27 => "No Sensor Connected",
+        30 => "File not Found",
+        50 => "Startup Error",
+        51 => "No Reply",
+        52 => "Connection Error",
+        53 => "Configuration Error",
+        54 => "Filesystem Error",
+        101 => "Firmware Error",
+        _ => "unknown reliability code",
+    };
 
     private static double? ParseLimit(string text, string name)
     {

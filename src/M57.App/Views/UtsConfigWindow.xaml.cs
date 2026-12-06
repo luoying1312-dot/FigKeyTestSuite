@@ -272,14 +272,23 @@ public partial class UtsConfigWindow : Window
         return v;
     }
 
-    private void OnGroupsGridMouseUp(object sender, MouseButtonEventArgs e)
+    private void OnToggleGroupCheckClick(object sender, RoutedEventArgs e)
     {
-        if (GroupsGrid.SelectedItem is TestNodeViewModel grp &&
-            GroupsGrid.CurrentColumn?.DisplayIndex == 2)
+        if (sender is FrameworkElement { DataContext: TestNodeViewModel grp })
         {
             grp.IsChecked = grp.IsChecked != true;
             SyncAllGroupsCheckbox();
             SequenceGrid.Items.Refresh();
+        }
+    }
+
+    private void OnToggleStepCheckClick(object sender, RoutedEventArgs e)
+    {
+        if (sender is FrameworkElement { DataContext: TestNodeViewModel step })
+        {
+            step.IsChecked = step.IsChecked != true;
+            SyncAllGroupsCheckbox();
+            GroupsGrid.Items.Refresh();
         }
     }
 
@@ -295,10 +304,9 @@ public partial class UtsConfigWindow : Window
         SyncAllGroupsCheckbox();
     }
 
-    private void OnPowerStepGridMouseUp(object sender, MouseButtonEventArgs e)
+    private void OnTogglePowerStepCheckClick(object sender, RoutedEventArgs e)
     {
-        if (PowerStepGrid.SelectedItem is PowerStepRow step &&
-            PowerStepGrid.CurrentColumn?.DisplayIndex == 5)
+        if (sender is FrameworkElement { DataContext: PowerStepRow step })
         {
             step.IsChecked = !step.IsChecked;
             SyncAllPowerStepsCheckbox();
@@ -376,14 +384,14 @@ public partial class UtsConfigWindow : Window
             var seqPath = !string.IsNullOrWhiteSpace(SequencePathBox.Text) && File.Exists(SequencePathBox.Text)
                 ? SequencePathBox.Text
                 : _vm.EditableScriptPath;
-            var pwrPath = !string.IsNullOrWhiteSpace(PowerScriptPathBox.Text)
-                ? PowerScriptPathBox.Text.Trim()
-                : _vm.Project.CycleScriptPath;
+            var pwrPath = PowerScriptPathBox.Text?.Trim() ?? "";
 
             var hasSeq = !string.IsNullOrWhiteSpace(seqPath) && File.Exists(seqPath);
             var hasPwrPath = !string.IsNullOrWhiteSpace(pwrPath);
             if (!hasSeq && !hasPwrPath)
             {
+                if (_vm.HasCycle || !string.IsNullOrWhiteSpace(_vm.Project.CycleScriptPath))
+                    _vm.UnloadCycleScriptCommand.Execute(null);
                 ConfigStatusText.Text = Loc.T("Cfg.Status.NoRefreshTarget");
                 return;
             }
@@ -420,6 +428,10 @@ public partial class UtsConfigWindow : Window
                         MessageBoxButton.OK, MessageBoxImage.Warning);
                     return;
                 }
+            }
+            else if (_vm.HasCycle || !string.IsNullOrWhiteSpace(_vm.Project.CycleScriptPath))
+            {
+                _vm.UnloadCycleScriptCommand.Execute(null);
             }
 
             RefreshFileBoxes();
@@ -509,6 +521,8 @@ public partial class UtsConfigWindow : Window
     private void OnClearPowerScript(object sender, RoutedEventArgs e)
     {
         _vm.UnloadCycleScriptCommand.Execute(null);
+        PowerScriptPathBox.Text = "";
+        CycleScriptBox.Text = "";
         RefreshFileBoxes();
         SyncAllPowerStepsCheckbox();
         PowerStepGrid.Items.Refresh();
@@ -779,10 +793,10 @@ public partial class UtsConfigWindow : Window
     {
         var seqMissing = !_vm.HasLoadedScript || _vm.FunctionGroups.Count == 0;
         var seqUnchecked = !seqMissing && _vm.FunctionGroups.All(g => g.IsChecked == false);
-        var pwrPath = !string.IsNullOrWhiteSpace(PowerScriptPathBox.Text)
-            ? PowerScriptPathBox.Text.Trim()
-            : _vm.Project.CycleScriptPath?.Trim() ?? "";
-        var pwrMissing = _vm.PowerSteps.Count == 0 && (pwrPath.Length > 0 || _vm.IsDv);
+        var pwrPath = PowerScriptPathBox.Text?.Trim() ?? "";
+        if (pwrPath.Length == 0 && (_vm.HasCycle || !string.IsNullOrWhiteSpace(_vm.Project.CycleScriptPath)))
+            _vm.UnloadCycleScriptCommand.Execute(null);
+        var pwrMissing = _vm.PowerSteps.Count == 0 && pwrPath.Length > 0;
         var pwrUnchecked = _vm.PowerSteps.Count > 0 && _vm.PowerSteps.All(p => !p.IsChecked);
 
         if (seqMissing || pwrMissing)
@@ -799,15 +813,9 @@ public partial class UtsConfigWindow : Window
                     Loc.T("Cfg.Msg.SeqMissingTitle"), MessageBoxButton.OK, MessageBoxImage.Warning);
                 return;
             }
-            if (pwrPath.Length > 0)
-            {
-                MessageBox.Show(this, Loc.T("Cfg.Msg.PowerStepMissingBody"),
-                    Loc.T("Cfg.Msg.PowerStepMissingTitle"), MessageBoxButton.OK, MessageBoxImage.Warning);
-                return;
-            }
-            var confirm = MessageBox.Show(this, Loc.T("Cfg.Msg.PowerNotLoadedConfirm"),
-                Loc.T("Cfg.Msg.PowerNotLoadedTitle"), MessageBoxButton.YesNo, MessageBoxImage.Warning, MessageBoxResult.No);
-            if (confirm != MessageBoxResult.Yes) return;
+            MessageBox.Show(this, Loc.T("Cfg.Msg.PowerStepMissingBody"),
+                Loc.T("Cfg.Msg.PowerStepMissingTitle"), MessageBoxButton.OK, MessageBoxImage.Warning);
+            return;
         }
 
         if (seqUnchecked)
@@ -828,35 +836,22 @@ public partial class UtsConfigWindow : Window
             MessageBox.Show(this, Loc.F("Cfg.Msg.DiagValidateFailed", err), Loc.T("Cfg.Title"), MessageBoxButton.OK, MessageBoxImage.Warning);
             return;
         }
-        if (_vm.HasCycle || !string.IsNullOrWhiteSpace(_vm.Project.CycleScriptPath))
+        if (!int.TryParse(_vm.LoopCountText.Trim(), out var total) || total < 1)
         {
-            if (!int.TryParse(_vm.LoopCountText.Trim(), out var total) || total < 1)
-            {
-                MessageBox.Show(this, Loc.T("Cfg.Msg.TotalCycleMin"), Loc.T("Cfg.Title"), MessageBoxButton.OK, MessageBoxImage.Warning);
-                return;
-            }
-            if (!int.TryParse(_vm.CycleStartText.Trim(), out var start) || start < 1 || start > total)
-            {
-                MessageBox.Show(this, Loc.F("Cfg.Msg.StartCycleRange", _vm.CycleStartText, total), Loc.T("Cfg.Title"), MessageBoxButton.OK, MessageBoxImage.Warning);
-                return;
-            }
-            if (_vm.Project.CycleRoundsOverride != total)
-            {
-                _vm.Project.CycleRoundsOverride = total;
-                _vm.MarkProjectDirty();
-            }
-            _vm.Project.Uts.StartCycle = start;
+            MessageBox.Show(this, Loc.T("Cfg.Msg.TotalCycleMin"), Loc.T("Cfg.Title"), MessageBoxButton.OK, MessageBoxImage.Warning);
+            return;
         }
-        else if (int.TryParse(_vm.LoopCountText.Trim(), out var total) && total >= 1 &&
-                 int.TryParse(_vm.CycleStartText.Trim(), out var start))
+        if (!int.TryParse(_vm.CycleStartText.Trim(), out var start) || start < 1 || start > total)
         {
-            if (start < 1 || start > total)
-            {
-                MessageBox.Show(this, Loc.F("Cfg.Msg.StartCycleRange", start, total), Loc.T("Cfg.Title"), MessageBoxButton.OK, MessageBoxImage.Warning);
-                return;
-            }
-            _vm.Project.Uts.StartCycle = start;
+            MessageBox.Show(this, Loc.F("Cfg.Msg.StartCycleRange", _vm.CycleStartText, total), Loc.T("Cfg.Title"), MessageBoxButton.OK, MessageBoxImage.Warning);
+            return;
         }
+        if (_vm.Project.CycleRoundsOverride != total)
+        {
+            _vm.Project.CycleRoundsOverride = total;
+            _vm.MarkProjectDirty();
+        }
+        _vm.Project.Uts.StartCycle = start;
         for (var i = 0; i < Math.Min(_vm.Stations.Count, _vm.Project.Uts.DutInfos.Count); i++)
         {
             var info = (_vm.Project.Uts.DutInfos[i] ?? "").Trim();

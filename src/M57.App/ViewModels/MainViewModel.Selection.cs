@@ -80,6 +80,7 @@ public partial class MainViewModel
     {
         foreach (var node in nodes)
         {
+            if (!node.IsVisibleInSidebar) continue;
             if (node.IsItem) yield return node;
             else if (node.IsExpanded)
                 foreach (var item in VisibleTestItems(node.Children)) yield return item;

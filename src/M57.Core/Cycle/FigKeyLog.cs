@@ -62,6 +62,9 @@ public sealed class FigKeyLog : IDisposable
     private readonly StreamWriter _info;
     private readonly StreamWriter _fail;
     private readonly Dictionary<int, StreamWriter> _data = new();
+    // 按测试项累计的汇总（含 CSV 不记录的继电器、等待、CAN 报文步骤），结束时写到 PDF_Log 供 PDF 文档日志使用
+    private readonly M57.Core.Reports.StepSummaryCollector _stepSummary = new();
+    private readonly List<CycleStation> _summaryStations = new();
     private readonly Dictionary<(int StationIndex, int Channel), (StreamWriter Writer, string DateTag, int Part, long Bytes)> _canLogs = new();
     private readonly Dictionary<int, (StreamWriter Writer, int Part, long Bytes)> _udsLogs = new();
     private readonly TdmsLogWriter? _tdms;
@@ -176,6 +179,7 @@ public sealed class FigKeyLog : IDisposable
                     throw new ArgumentException($"Duplicate log station index {station.Index}.", nameof(stations));
                 var writer = _data[station.Index] = Open(DataPath(station));
                 writer.WriteLine(header);
+                _summaryStations.Add(station);
             }
 
             if (_enableCanLog)
@@ -491,6 +495,8 @@ public sealed class FigKeyLog : IDisposable
     public void WriteStepResult(DateTime time, EnvironmentReading env, CycleStation station, int round,
         string function, TestItemDefinition item, TestResult result)
     {
+        try { _stepSummary.Record(station.Index, station.Module, SlotDut(station), round, time, function, item, result); }
+        catch (Exception e) when (e is not OutOfMemoryException) { BusLogWriteFailures++; }
         WriteStepArtifacts(time, station, item, result);
         var type = item.Params.GetString("lv_type").Trim();
         if (IsCcu && type.StartsWith("TSNS", StringComparison.OrdinalIgnoreCase)) return;
@@ -986,6 +992,19 @@ public sealed class FigKeyLog : IDisposable
             if (!_syncDisposed)
             {
                 _syncDisposed = true;
+                // 测试项汇总落盘（PDF 文档日志的数据来源）；失败不影响 CSV 等原始数据的关闭
+                foreach (var station in _summaryStations)
+                {
+                    try
+                    {
+                        if (_stepSummary.Snapshot(station.Index) is { } summary)
+                            summary.Save(M57.Core.Reports.StepSummaryFile.PathFor(DataPath(station)));
+                    }
+                    catch (Exception e) when (e is IOException or UnauthorizedAccessException or NotSupportedException)
+                    {
+                        BusLogWriteFailures++;
+                    }
+                }
                 try { _info?.Dispose(); }
                 catch (Exception ex) { errors.Add(ex); }
                 try { _fail?.Dispose(); }
@@ -1027,6 +1046,9 @@ public sealed class NonCycleLogSession : IDisposable
     private readonly Dictionary<int, CycleStation> _stationsByIndex;
     private readonly IDisposable _subscription;
     private readonly object _sync = new();
+    // 本次执行过的测试项（按 Id 去重），结束时据此找出脚本里的 LVDS 比对通道并归档采集画面
+    private readonly Dictionary<string, TestItemDefinition> _executedItems = new(StringComparer.Ordinal);
+    private bool _lvdsArchived;
     private bool _closing;
     private bool _samplerStopped;
     private bool _finalSampleAttempted;
@@ -1045,10 +1067,12 @@ public sealed class NonCycleLogSession : IDisposable
         int totalRounds,
         uint fallbackTxId,
         uint fallbackRxId,
-        Func<EnvironmentReading> envProvider)
+        Func<EnvironmentReading> envProvider,
+        TestDataFormat format = TestDataFormat.Template,
+        string? namePrefix = null)
     {
         _stationsByIndex = stations.ToDictionary(s => s.Index);
-        _log = new FigKeyLog(logRoot, started, stations, TestDataFormat.Template, slotDuts, enableCanLog: true, enableTdms: true);
+        _log = new FigKeyLog(logRoot, started, stations, format, slotDuts, enableCanLog: true, enableTdms: format != TestDataFormat.CcuV17, namePrefix: namePrefix);
         IDisposable? subscription = null;
         try
         {
@@ -1074,6 +1098,9 @@ public sealed class NonCycleLogSession : IDisposable
 
     public string Directory => _log.Directory;
 
+    /// <summary>关闭时归档的 LVDS 采集画面数量。</summary>
+    public int LvdsImagesArchived { get; private set; }
+
     public void BeginRound(int round, int totalRounds, string modeLabel, TimeSpan cycleElapsed)
     {
         lock (_sync)
@@ -1091,6 +1118,7 @@ public sealed class NonCycleLogSession : IDisposable
             if (!_stationsByIndex.TryGetValue(stationIndex, out var station)) return;
             var function = !string.IsNullOrWhiteSpace(item.Group) ? item.Group : item.Category.ToString();
             _log.WriteStepResult(DateTime.Now, env, station, round, function, item, result);
+            if (!string.IsNullOrEmpty(item.Id)) _executedItems.TryAdd(item.Id, item);
         }
     }
 
@@ -1123,6 +1151,14 @@ public sealed class NonCycleLogSession : IDisposable
                 try { _subscription.Dispose(); }
                 catch (Exception ex) { AddFlattenedError(errors, ex); }
                 finally { _subscriptionDisposed = true; }
+            }
+
+            // CCU_V1.7：与循环测试一样，把本次运行的 LVDS 采集画面归档到 Module{N}\Module{N}_LVDS\
+            if (!_lvdsArchived && !_logDisposed)
+            {
+                _lvdsArchived = true;
+                try { LvdsImagesArchived = _log.CollectLvdsImages(_stationsByIndex.Values.ToList(), _executedItems.Values); }
+                catch (Exception ex) { AddFlattenedError(errors, ex); }
             }
 
             if (!_stopWritten && !_logDisposed)

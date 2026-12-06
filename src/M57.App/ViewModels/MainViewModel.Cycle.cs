@@ -241,7 +241,7 @@ public partial class MainViewModel
             Info("INFO", $"Loaded cycle script {plan.Name}: {phases.Count} phases per round, dwell {plan.RoundDwell.TotalMinutes:0.###} min per round, table rounds {plan.TableRounds} ({nextPath})");
             RefreshCyclePlan();
             NotifyCycleChanged();
-            if (switchToCycleTab) SelectedTab = CycleTabIndex;
+            // 循环计划页已从界面移除，加载循环脚本后不再跳转过去
             return true;
         }
         catch (ScriptFormatException e)
@@ -268,13 +268,12 @@ public partial class MainViewModel
         return false;
     }
 
-    /// <summary>在保存工程或刷新同一个已加载电源表前，同步界面上的有效循环轮数与起始轮次。</summary>
+    /// <summary>在保存工程或刷新同一个已加载电源表前，同步界面上的有效循环轮数与起始轮次（无电源脚本时同样保留）。</summary>
     private void CaptureCycleSettings()
     {
-        if (!HasCycle && string.IsNullOrWhiteSpace(Project.CycleScriptPath)) return;
         if (int.TryParse(LoopCountText?.Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out var rounds) && rounds >= 1)
             Project.CycleRoundsOverride = rounds;
-        if (int.TryParse(CycleStartText?.Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out var start))
+        if (int.TryParse(CycleStartText?.Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out var start) && start >= 1)
             Project.Uts.StartCycle = start;
     }
 
@@ -298,13 +297,25 @@ public partial class MainViewModel
         if (IsRunning || (_cyclePlan is null && string.IsNullOrEmpty(Project.CycleScriptPath))) return;
         _cyclePlan = null;
         Project.CycleScriptPath = "";
-        Project.CycleRoundsOverride = null;
-        Project.Uts.StartCycle = 1;
-        CycleStartText = "1";
+        if (!int.TryParse(LoopCountText?.Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out var rounds) || rounds < 1)
+        {
+            rounds = 1;
+            LoopCountText = "1";
+        }
+        Project.CycleRoundsOverride = rounds;
+        if (!int.TryParse(CycleStartText?.Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out var start) || start < 1 || start > rounds)
+        {
+            Project.Uts.StartCycle = 1;
+            CycleStartText = "1";
+        }
+        else
+        {
+            Project.Uts.StartCycle = start;
+        }
         MarkProjectDirty();
         CycleName = Loc.T("Cycle.NotLoaded");
         CycleToolTip = Loc.T("Cycle.LoadTip");
-        Info("INFO", "Cycle script unloaded. Start runs the sequence without power cycling.");
+        Info("INFO", "Cycle script unloaded. Start runs the sequence by configured test count without power cycling.");
         RefreshCyclePlan();
         NotifyCycleChanged();
     }
@@ -370,9 +381,9 @@ public partial class MainViewModel
                 : Loc.F("Cycle.KeptDefaultTip", Project.CycleScriptPath);
             if (Project.CycleRoundsOverride is int savedRounds && savedRounds >= 1)
                 LoopCountText = savedRounds.ToString(CultureInfo.InvariantCulture);
-            else if (!string.IsNullOrWhiteSpace(Project.CycleScriptPath))
+            else
                 LoopCountText = "1";
-            CycleStartText = Project.Uts.StartCycle.ToString(CultureInfo.InvariantCulture);
+            CycleStartText = Math.Max(1, Project.Uts.StartCycle).ToString(CultureInfo.InvariantCulture);
         }
         RefreshCyclePlan();
         NotifyCycleChanged();
@@ -411,44 +422,63 @@ public partial class MainViewModel
             foreach (var l in _cycleSleepGroupNode.Leaves()) yield return l;
     }
 
-    /// <summary>同步主界面右侧 Function/Tree 侧栏（保留 TestGroup 工作分组，并在循环脚本启用时加入准备与休眠阶段分组）。</summary>
+    /// <summary>同步主界面右侧 Function/Tree 侧栏：只显示已勾选的工作分组/测试项，Initial 与 Sleep 除外默认显示。</summary>
     private void RebuildSidebarCycleNodes()
     {
-        SidebarFunctionGroups.Clear();
-        SidebarNodes.Clear();
         _auxNodeById.Clear();
         _cyclePrepareGroupNode = null;
         _cycleSleepGroupNode = null;
 
-        var showAux = HasCycle && _script is { IsOriginalWorkbook: true } or { IsFigKeySequence: true };
+        var showAux = _script is { IsOriginalWorkbook: true } or { IsFigKeySequence: true };
         if (showAux && SheetName(CyclePrepareSheet) is { Length: > 0 } prepSheet &&
             _script!.AuxSheets.TryGetValue(prepSheet, out var prepItems) &&
             FunctionGroups.All(g => !g.Title.Equals(prepSheet, StringComparison.OrdinalIgnoreCase)))
         {
             _cyclePrepareGroupNode = BuildAuxGroupNode(prepSheet, prepItems);
-            SidebarFunctionGroups.Add(_cyclePrepareGroupNode);
-            SidebarNodes.Add(_cyclePrepareGroupNode);
         }
-
-        foreach (var root in Nodes) SidebarNodes.Add(root);
-        foreach (var grp in FunctionGroups) SidebarFunctionGroups.Add(grp);
 
         if (showAux && _script is { IsFigKeySequence: true } figKey)
         {
             var sleepSteps = figKey.AuxSheets.GetValueOrDefault("SleepSetup", [])
                 .Concat(figKey.AuxSheets.GetValueOrDefault("Sleep", [])).ToArray();
             if (sleepSteps.Length > 0)
-            {
                 _cycleSleepGroupNode = BuildAuxGroupNode("Sleep", sleepSteps);
-                SidebarFunctionGroups.Add(_cycleSleepGroupNode);
-                SidebarNodes.Add(_cycleSleepGroupNode);
-            }
         }
         else if (showAux && SheetName(CycleSleepSheet) is { Length: > 0 } sleepSheet &&
             _script!.AuxSheets.TryGetValue(sleepSheet, out var sleepItems) &&
             FunctionGroups.All(g => !g.Title.Equals(sleepSheet, StringComparison.OrdinalIgnoreCase)))
         {
             _cycleSleepGroupNode = BuildAuxGroupNode(sleepSheet, sleepItems);
+        }
+
+        RefreshSidebarSelectionVisibility();
+    }
+
+    /// <summary>按当前勾选状态刷新主界面右侧栏显示（保留已有的 Initial / Sleep 辅助节点状态）。</summary>
+    private void RefreshSidebarSelectionVisibility()
+    {
+        SidebarFunctionGroups.Clear();
+        SidebarNodes.Clear();
+
+        if (_cyclePrepareGroupNode is not null)
+        {
+            SidebarFunctionGroups.Add(_cyclePrepareGroupNode);
+            SidebarNodes.Add(_cyclePrepareGroupNode);
+        }
+
+        foreach (var root in Nodes)
+        {
+            if (root.IsVisibleInSidebar)
+                SidebarNodes.Add(root);
+        }
+        foreach (var grp in FunctionGroups)
+        {
+            if (grp.IsVisibleInSidebar)
+                SidebarFunctionGroups.Add(grp);
+        }
+
+        if (_cycleSleepGroupNode is not null)
+        {
             SidebarFunctionGroups.Add(_cycleSleepGroupNode);
             SidebarNodes.Add(_cycleSleepGroupNode);
         }
@@ -659,7 +689,7 @@ public partial class MainViewModel
         if (profile is null || plan is null || IsRunning || _loading || IsShuttingDown) return;
         if (!IsDv || script is null)
         {
-            CycleInputError(Loc.T("Cycle.Err.RequiresDv"), "The cycle test needs a DV sequence. Load the original L243 workbook first.");
+            CycleInputError(Loc.T("Cycle.Err.RequiresDv"), "The cycle test needs a DV sequence. Load the original bench workbook first.");
             return;
         }
         if (!TryReadCycleInputs(out var rounds, out var startRound, out var interval, out var scale)) return;
@@ -719,6 +749,7 @@ public partial class MainViewModel
             MarkProjectDirty();
         }
 
+        var cycleStartAt = DateTime.Now;
         using var cancellation = new CancellationTokenSource();
         var completion = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         _runCancellation = cancellation;
@@ -736,7 +767,7 @@ public partial class MainViewModel
         CanPause = false;
         OverallText = "Running";
         RunInfoText = Loc.F("Cycle.Run.Preparing", plan.Name);
-        ExportReportCommand.NotifyCanExecuteChanged();
+        ExportHistoryPdfCommand.NotifyCanExecuteChanged();
         if (SelectedTab != CycleTabIndex && SelectedTab != StationTabIndex && (SelectedTab < 0 || SelectedTab > 5))
             SelectedTab = DefaultTab;
         try
@@ -784,7 +815,11 @@ public partial class MainViewModel
             ApplyStationSteps(CycleOverviewSteps(sequences));
             _runStations = enabled;
             if (SelectedStation is not { Enabled: true }) SelectedStation = enabled[0];
-            foreach (var station in enabled) station.OnStarted();
+            foreach (var station in enabled)
+            {
+                station.ResetRunningLed();
+                station.OnStarted();
+            }
             Results.Clear();
             PassCount = FailCount = WarnCount = 0;
             foreach (var leaf in AllLeaves()) leaf.Status = TestStatus.NotRun;
@@ -809,6 +844,9 @@ public partial class MainViewModel
             CaptureSelection();
             var projectSnapshot = Project.Clone();
             projectSnapshot.UseSimulation = AllowCliSimulation;
+            // 只生成 PDF_Log 下的测试项汇总 PDF，不生成按工位的 Reports 报告
+            projectSnapshot.ReportPdf = false;
+            projectSnapshot.ReportExcel = false;
             var cycleStations = enabled.Select(s => new CycleStation(s.Index, ResolveStationDut(s.Index), manager.Stations.First(r => r.Index == s.Index).Hub)).ToList();
             relays = Project.UseSimulation
                 ? new SimulatedRelayBoard()
@@ -816,7 +854,7 @@ public partial class MainViewModel
                     ? new DmcCycleRelayBoard(enabled.Select(s => _bench.Station(s.Index)!.DmcManual!).ToList())
                     : new CommandRelayBoard(_bench.Power);
             IPowerSupply? powerSupply = manager.Bench.PowerSupply;
-            var runner = new CycleRunner(profile, projectSnapshot, powerSupply, relays, _debugRegistry);
+            var runner = new CycleRunner(profile, projectSnapshot, powerSupply, relays, _debugRegistry, Store);
             var configs = projectSnapshot.Stations;
             runner.Log += (e, index) =>
             {
@@ -857,13 +895,13 @@ public partial class MainViewModel
             var effectiveRounds = rounds - startRound + 1;
             var total = TimeSpan.FromTicks((long)(plan.RoundDwell.Ticks * effectiveRounds / scale));
             ResetLiveTelemetry();
-            var cycleStartAt = DateTime.Now;
+            cycleStartAt = DateTime.Now;
             TestStartText = cycleStartAt.ToString("yyyy/MM/dd HH:mm:ss");
             EstimatedEndText = total > TimeSpan.Zero ? (cycleStartAt + total).ToString("yyyy/MM/dd HH:mm:ss") : "—";
             StepTotalTimeText = FormatHourMin(total);
             StepRemainingTimeText = FormatHourMin(total);
             clock.Start();
-            _cycleTimer = new DispatcherTimer(TimeSpan.FromMilliseconds(250), DispatcherPriority.Normal, (_, _) => UpdateCycleClock(clock, total), _ui);
+            _cycleTimer = new DispatcherTimer(TimeSpan.FromMilliseconds(250), DispatcherPriority.Normal, (_, _) => UpdateCycleClock(clock, cycleStartAt, total), _ui);
             RunInfoText = Loc.F("Cycle.Run.Started", plan.Name, rounds, scale > 1 ? Loc.F("Cycle.Run.TimeScaleSuffix", scale) : "");
             ct.ThrowIfCancellationRequested();
             cycleOwnsSupply = true;
@@ -882,6 +920,7 @@ public partial class MainViewModel
         }
         finally
         {
+            string? pdfLogDir = null;
             try
             {
                 try { (relays as IDisposable)?.Dispose(); }
@@ -930,6 +969,7 @@ public partial class MainViewModel
                 CurrentStepRemainingTimeText = "0Hour:0Minute";
                 foreach (var station in _runStations)
                 {
+                    station.CommitRoundResult(aborted: summary is null || summary.Aborted);
                     station.IsBusy = false;
                     station.AbortRunningStep();
                     if (station.Overall != "Running") continue;
@@ -970,6 +1010,42 @@ public partial class MainViewModel
                         summary.Error = (summary.Error.Length > 0 ? summary.Error + " | " : "") + "Hardware shutdown incomplete.";
                 }
                 LastCycleSummary = summary;
+                if (summary?.StationRuns is { Count: > 0 } cycleRuns)
+                {
+                    foreach (var run in cycleRuns)
+                    {
+                        var st = _runStations.FirstOrDefault(s =>
+                            string.Equals(s.Name, run.Station, StringComparison.OrdinalIgnoreCase) ||
+                            string.Equals(s.ModuleLabel.Replace(" ", ""), run.Station.Replace(" ", ""), StringComparison.OrdinalIgnoreCase));
+                        if (st is not null)
+                        {
+                            st.LastRun = run;
+                            if (!string.IsNullOrEmpty(run.Mis)) st.Mis = run.Mis;
+                        }
+                    }
+                    _lastBatchRuns = cycleRuns.ToList();
+                    _lastRun = SelectedStation?.LastRun ?? cycleRuns[0];
+                }
+                else if (ct.IsCancellationRequested)
+                {
+                    var abortedRuns = PersistEarlyAbortedRuns(
+                        profile,
+                        dv: true,
+                        mode: RunMode.DvPvAuto,
+                        started: cycleStartAt,
+                        round: startRound,
+                        totalRounds: rounds,
+                        stationTarget: null);
+                    if (abortedRuns.Count > 0)
+                    {
+                        _lastBatchRuns = abortedRuns;
+                        _lastRun = SelectedStation?.LastRun ?? abortedRuns[0];
+                    }
+                }
+                pdfLogDir = !string.IsNullOrWhiteSpace(summary?.LogDirectory)
+                    ? summary.LogDirectory
+                    : CycleLogDirText;
+                RefreshHistory();
             }
             finally
             {
@@ -977,17 +1053,19 @@ public partial class MainViewModel
                 IsRunning = false;
                 IsPaused = false;
                 CanPause = false;
-                CurrentItemText = "";
+                ClearActiveRunningStep();
                 CurrentStepCounterText = "0 / 0";
                 _stationCycleUi.Clear();
                 _cycleStageTotals.Clear();
                 _cycleFirstItemIds.Clear();
                 _lastActivatedSidebarTitle = "";
                 ClearCurrentSelections();
-                ExportReportCommand.NotifyCanExecuteChanged();
+                ExportHistoryPdfCommand.NotifyCanExecuteChanged();
                 _runCancellation = null;
                 _runCompletion = null;
                 completion.TrySetResult();
+                // 已断电且界面已退出“测试中”：后台生成 PDF 文档日志，不占用下一次测试
+                StartBackgroundPdfExport(pdfLogDir);
             }
         }
     }
@@ -1100,7 +1178,11 @@ public partial class MainViewModel
         if (isNewRound)
         {
             foreach (var station in _runStations)
+            {
+                station.CommitRoundResult(aborted: false);
                 RefreshUiForNewCyclePass(station, clearAux: true);
+            }
+            UpdateStationAggregate();
             _memoryWatchdog.MaybeCompactBetweenRounds();
         }
         var phase = state.Phase;
@@ -1148,7 +1230,7 @@ public partial class MainViewModel
         CurrentStepRemainingTimeText = FormatStepHourMinute(phaseRemaining);
     }
 
-    private void UpdateCycleClock(Stopwatch clock, TimeSpan total)
+    private void UpdateCycleClock(Stopwatch clock, DateTime startAt, TimeSpan total)
     {
         var elapsed = clock.Elapsed;
         var overallRemaining = total - elapsed;
@@ -1164,7 +1246,7 @@ public partial class MainViewModel
 
         StepTotalTimeText = FormatHourMin(total > elapsed ? total : elapsed);
         StepRemainingTimeText = FormatHourMin(overallRemaining);
-        EstimatedEndText = (DateTime.Now + overallRemaining).ToString("yyyy/MM/dd HH:mm:ss");
+        EstimatedEndText = total > TimeSpan.Zero ? (startAt + total).ToString("yyyy/MM/dd HH:mm:ss") : "—";
         if (IsRunning)
             _ = PollLiveTelemetryAsync();
 
@@ -1287,6 +1369,13 @@ public partial class MainViewModel
         if (stage != CycleStage.Work)
             st.AuxItemStatus[item.Id] = TestStatus.Running;
 
+        var activeGroup = stage == CycleStage.Prepare
+            ? (string.IsNullOrWhiteSpace(_cyclePrepareGroupNode?.Title) ? "Initial" : _cyclePrepareGroupNode.Title)
+            : stage is CycleStage.SleepEnter or CycleStage.SleepRepeat
+                ? (string.IsNullOrWhiteSpace(_cycleSleepGroupNode?.Title) ? "Sleep" : _cycleSleepGroupNode.Title)
+                : item.Group;
+        UpdateActiveRunningStep(station.DisplayName, item, activeGroup);
+
         if (!ReferenceEquals(station, SelectedStation)) return;
         CycleItemText = $"{station.DisplayName}：{station.CurrentStep}";
         SyncCycleUiToSidebar(station, forceScroll: stage is CycleStage.SleepEnter or CycleStage.SleepRepeat);
@@ -1315,9 +1404,6 @@ public partial class MainViewModel
                 station.CurrentStep = Loc.F("Cycle.Step.SleepLoop", _cycleState?.Phase.Step ?? "", pass, item.Name);
             }
         }
-        if (result.Status == TestStatus.Pass) PassCount++;
-        else if (result.Status is TestStatus.Fail or TestStatus.Error) FailCount++;
-        else WarnCount++;
         if (ReferenceEquals(station, SelectedStation))
         {
             UpdateLiveTelemetryFromResult(result);
@@ -1340,8 +1426,12 @@ public partial class MainViewModel
                 node.Parent.RuntimeBadge = st!.Badge;
             }
         }
-        if (st is not null)
-            CurrentItemText = $"{station.DisplayName}：{station.CurrentStep}";
+        if (st is { Stage: CycleStage.SleepRepeat } &&
+            string.Equals(ActiveRunningModule, station.DisplayName, StringComparison.Ordinal))
+        {
+            var sleepGroup = string.IsNullOrWhiteSpace(_cycleSleepGroupNode?.Title) ? "Sleep" : _cycleSleepGroupNode.Title;
+            UpdateActiveRunningStep(station.DisplayName, item, sleepGroup);
+        }
 
         if (Results.Count >= MaxCycleResultRows) Results.RemoveAt(0);
         Results.Add(row);
@@ -1372,8 +1462,11 @@ public partial class MainViewModel
         foreach (var grp in SidebarFunctionGroups) { grp.IsCurrent = false; grp.RuntimeBadge = ""; }
 
         CurrentStepCounterText = st.StepCounterText;
-        if (!string.IsNullOrEmpty(station.CurrentStep))
+        if (!IsRunning && !string.IsNullOrEmpty(station.CurrentStep))
+        {
             CurrentItemText = $"{station.DisplayName}：{station.CurrentStep}";
+            CurrentItemToolTip = CurrentItemText;
+        }
 
         var activeLeaf = !string.IsNullOrEmpty(st.ActiveItemId) ? FindSidebarLeafNode(st.ActiveItemId) : null;
         if (activeLeaf is not null)

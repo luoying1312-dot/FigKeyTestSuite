@@ -66,7 +66,8 @@ public sealed class Cmw100ScriptTests
             (StateQuery, "RUN"),
             (StateQuery, "RDY"),
             (ResultQuery, "0,99,23.7"),
-            (ResultQuery, "4,99,23.7"),
+            (ResultQuery, "6,INV"),
+            (ResultQuery, "16,INV"),
             (ResultQuery, "0,99,NAV"),
             ("SOURce:GPRF:GEN1:STATe OFF", null),
             ("SOURce:GPRF:GEN1:STATe?", "OFF"),
@@ -89,7 +90,14 @@ public sealed class Cmw100ScriptTests
         await executor.ExecuteAsync(read, result, ctx, deadline.Token);
         Assert.Equal(TestStatus.Pass, result.Status);
         Assert.Equal("23.7", Assert.Single(result.Measurements).Value);
-        Assert.Contains("reliability", (await Assert.ThrowsAsync<IOException>(() =>
+        // 触发超时（没检测到射频信号）是产品发射问题：判 FAIL 并写明原因，不当作仪器通讯错误
+        var noSignal = new TestResult();
+        await executor.ExecuteAsync(read, noSignal, ctx, deadline.Token);
+        Assert.Equal(TestStatus.Fail, noSignal.Status);
+        Assert.Contains("Trigger Timeout", Assert.Single(noSignal.Measurements).Value);
+        Assert.Contains("no RF burst", noSignal.Message);
+        // 仪器 / 配置类代码仍按仪器错误处理，并给出代码含义
+        Assert.Contains("RF Not Available", (await Assert.ThrowsAsync<IOException>(() =>
             executor.ExecuteAsync(read, new TestResult(), ctx, deadline.Token))).Message);
         Assert.Contains("valid measurement", (await Assert.ThrowsAsync<IOException>(() =>
             executor.ExecuteAsync(read, new TestResult(), ctx, deadline.Token))).Message);

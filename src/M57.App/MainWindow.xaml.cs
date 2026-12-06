@@ -265,22 +265,37 @@ public partial class MainWindow : Window
     {
         if (SelectedMatrixCell() is not { } cell) return;
         _vm.SelectMatrixCell(cell);
-        _vm.SelectedTab = MainViewModel.ResultsTabIndex;
+        // 测试结果页已移除：双击单元格跳到该 Module 的明细页签
+        if (cell.StationIndex is >= 0 and < 6) _vm.SelectedTab = cell.StationIndex;
     }
 
     private void ModuleTraceGrid_MouseDoubleClick(object sender, MouseButtonEventArgs e)
     {
-        if (sender is DataGrid { SelectedItem: MeasurementTraceRow { ParentRow: { } row } })
-        {
-            _vm.SelectedResult = row;
-            _vm.SelectedTab = MainViewModel.ResultsTabIndex;
-        }
+        // 只在数据行上双击才弹详情（避免双击表头、滚动条时误弹）
+        if (e.OriginalSource is not DependencyObject src || FindAncestor<DataGridRow>(src) is not { Item: MeasurementTraceRow trace })
+            return;
+        if (trace.ParentRow is { } row) _vm.SelectedResult = row;
+        var module = _vm.IsDv && _vm.SelectedTab is >= 0 and < 6 && _vm.SelectedTab < _vm.Stations.Count
+            ? _vm.Stations[_vm.SelectedTab].DisplayName
+            : "Module 1";
+        new TraceRowDetailWindow(trace, module) { Owner = this }.Show();
+        e.Handled = true;
+    }
+
+    private static T? FindAncestor<T>(DependencyObject? node) where T : DependencyObject
+    {
+        while (node is not null and not T)
+            node = node is System.Windows.Media.Visual or System.Windows.Media.Media3D.Visual3D
+                ? System.Windows.Media.VisualTreeHelper.GetParent(node)
+                : LogicalTreeHelper.GetParent(node);
+        return node as T;
     }
 
     private void UserButton_Click(object sender, RoutedEventArgs e)
     {
         if (sender is Button { ContextMenu: { } menu } btn)
         {
+            menu.DataContext = DataContext;
             menu.PlacementTarget = btn;
             menu.Placement = PlacementMode.Bottom;
             menu.IsOpen = true;
@@ -314,16 +329,6 @@ public partial class MainWindow : Window
         if (sender is MenuItem { Parent: ContextMenu { PlacementTarget: TabItem tab } } &&
             int.TryParse(tab.Tag?.ToString(), out var idx))
         {
-            OpenDebugWindowForStation(idx);
-        }
-    }
-
-    private void DebugStationButton_Click(object sender, RoutedEventArgs e)
-    {
-        if (sender is Button { Tag: int idx })
-        {
-            if (idx >= 0 && idx < _vm.Stations.Count)
-                _vm.SelectedStation = _vm.Stations[idx];
             OpenDebugWindowForStation(idx);
         }
     }
@@ -405,13 +410,19 @@ public partial class MainWindow : Window
             e.Cancel = true;
             return;
         }
-        if (!SuppressClosePrompts && _vm.IsRunning &&
-            MessageBox.Show(this, "A test is currently running. Abort and exit?", App.DisplayName, MessageBoxButton.YesNo, MessageBoxImage.Warning) != MessageBoxResult.Yes)
+        // 第一步：二次确认（测试运行中时提示会中止测试并安全断电）
+        if (!SuppressClosePrompts && !ExitConfirmWindow.Confirm(this, _vm.IsRunning))
         {
             e.Cancel = true;
             return;
         }
         if (!SuppressClosePrompts && !_vm.CanProceedWithProjectChange())
+        {
+            e.Cancel = true;
+            return;
+        }
+        // 第二步：退出倒计时，期间可取消
+        if (!SuppressClosePrompts && !ExitConfirmWindow.Countdown(this))
         {
             e.Cancel = true;
             return;

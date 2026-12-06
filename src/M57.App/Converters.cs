@@ -79,10 +79,11 @@ public sealed class BoolVisibilityConverter : IValueConverter
     public object ConvertBack(object value, Type targetType, object parameter, CultureInfo culture) => throw new NotSupportedException();
 }
 
-/// <summary>Module 1..6 页签 LED 状态灯颜色（严格复刻 LabVIEW Main.vi：运行中亮黄，通过绿，失败红，未运行银灰）。</summary>
+/// <summary>Module 1..6 页签 LED 状态灯颜色（未开始灰，测试中蓝，测试中出现 FAIL 变黄，结束 PASS 绿，结束 FAIL 红）。</summary>
 public sealed class ModuleLedBrushConverter : IValueConverter
 {
-    private static readonly Brush LedRunning = Create(0xFA, 0xCC, 0x15);
+    private static readonly Brush LedRunning = Create(0x25, 0x63, 0xEB);
+    private static readonly Brush LedWarn = Create(0xF5, 0x9E, 0x0B);
     private static readonly Brush LedPass = Create(0x22, 0xC5, 0x5E);
     private static readonly Brush LedFail = Create(0xEF, 0x44, 0x44);
     private static readonly Brush LedIdle = Create(0x9C, 0xA3, 0xAF);
@@ -98,6 +99,7 @@ public sealed class ModuleLedBrushConverter : IValueConverter
         ? s switch
         {
             TestStatus.Running => LedRunning,
+            TestStatus.Warn => LedWarn,
             TestStatus.Pass => LedPass,
             TestStatus.Fail or TestStatus.Error => LedFail,
             _ => LedIdle,

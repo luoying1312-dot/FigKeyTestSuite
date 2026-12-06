@@ -1080,6 +1080,32 @@ public sealed class RecheckFixTests
         Assert.Equal([14.0], psu.Volts);
     }
 
+    private sealed class OrderedSupply : IPowerSupply
+    {
+        public readonly List<string> Calls = new();
+        public Task SetVoltageAsync(double volts, CancellationToken ct = default) { lock (Calls) Calls.Add($"VOLT {volts}"); return Task.CompletedTask; }
+        public Task SetOutputAsync(bool on, CancellationToken ct = default) { lock (Calls) Calls.Add(on ? "OUTP ON" : "OUTP OFF"); return Task.CompletedTask; }
+    }
+
+    [Fact]
+    public async Task SharedVoltage_turns_output_on_after_setting_voltage()
+    {
+        // 未加载电源脚本按轮次运行时，脚本 Power 步骤是唯一的上电入口：只设电压不开输出会让 DUT 一直断电
+        var psu = new OrderedSupply();
+        var bench = new SharedBenchCoordinator(psu, null);
+        bench.BeginRun([0, 1]);
+        await Task.WhenAll(
+                bench.SetSharedVoltageAsync(0, 14, CancellationToken.None),
+                bench.SetSharedVoltageAsync(1, 14, CancellationToken.None))
+            .WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Equal(["VOLT 14", "OUTP ON"], psu.Calls);
+        Assert.Equal(1, bench.PowerCycleCount);
+
+        var direct = new OrderedSupply();
+        await new SharedBenchCoordinator(direct, null).SetSharedVoltageAsync(0, 13.5, CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Equal(["VOLT 13.5", "OUTP ON"], direct.Calls);
+    }
+
     [Fact]
     public async Task SharedBench_power_lock_is_reentrant_for_same_station_and_exclusive_across_stations()
     {

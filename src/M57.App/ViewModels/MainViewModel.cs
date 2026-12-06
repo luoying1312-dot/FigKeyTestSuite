@@ -36,6 +36,7 @@ public partial class MainViewModel : ObservableObject
     private List<TestItemDefinition> _items = new();
     private Dictionary<string, TestNodeViewModel> _nodeById = new();
     private RunRecord? _lastRun;
+    private List<RunRecord> _lastBatchRuns = new();
     private bool _loading;
     private bool _suppressDirty;
     private CancellationTokenSource? _runCancellation;
@@ -122,13 +123,15 @@ public partial class MainViewModel : ObservableObject
     /// <summary>仅限命令行 --demo 冒烟/长周期老化使用；正常交互启动始终为 false（强制实机硬件模式）。</summary>
     internal bool AllowCliSimulation { get; set; }
 
-    [ObservableProperty, NotifyPropertyChangedFor(nameof(CurrentStatusDisplay), nameof(BottomStatusState), nameof(BottomStatusText), nameof(Module1TabStatus))]
+    [ObservableProperty, NotifyPropertyChangedFor(nameof(CurrentStatusDisplay), nameof(CurrentModuleDisplay), nameof(BottomStatusState), nameof(BottomStatusText), nameof(Module1TabStatus))]
     private bool _isRunning;
     [ObservableProperty, NotifyPropertyChangedFor(nameof(CurrentStatusDisplay), nameof(BottomStatusState), nameof(BottomStatusText))]
     private bool _isPaused;
     [ObservableProperty] private bool _canPause;
     [ObservableProperty] private bool _isShuttingDown;
+    [ObservableProperty, NotifyPropertyChangedFor(nameof(CurrentModuleDisplay))] private string _activeRunningModule = "";
     [ObservableProperty] private string _currentItemText = "";
+    [ObservableProperty] private string _currentItemToolTip = "";
     [ObservableProperty, NotifyPropertyChangedFor(nameof(BottomStatusText), nameof(Module1TabStatus))] private int _passCount;
     [ObservableProperty, NotifyPropertyChangedFor(nameof(BottomStatusText), nameof(Module1TabStatus))] private int _failCount;
     [ObservableProperty, NotifyPropertyChangedFor(nameof(BottomStatusText))] private int _warnCount;
@@ -143,8 +146,49 @@ public partial class MainViewModel : ObservableObject
         : OverallText == "ABORT" ? Loc.T("Common.Stop") : OverallText;
 
     public string CurrentModuleDisplay => IsDv
-        ? (IsRunning ? Loc.T("Status.AllModule") : (SelectedStation?.DisplayName ?? Loc.T("Status.AllModule")))
+        ? (IsRunning
+            ? (!string.IsNullOrEmpty(ActiveRunningModule) ? ActiveRunningModule : (SelectedStation?.DisplayName ?? "—"))
+            : (SelectedStation?.DisplayName ?? "—"))
         : "Module 1";
+
+    /// <summary>格式化当前正在执行的步骤显示文本（如 "RF_TX - TxPower_1" 或 "WakeUP_Sleep-R002"）。</summary>
+    internal static string FormatActiveStepText(TestItemDefinition item, string? stageGroup = null)
+    {
+        var group = !string.IsNullOrWhiteSpace(stageGroup) ? stageGroup.Trim() : (item.Group ?? "").Trim();
+        var name = !string.IsNullOrWhiteSpace(item.Name) ? item.Name.Trim() : (item.Id ?? "").Trim();
+        if (group.Length == 0) return name;
+        if (name.Length == 0) return group;
+        if (name.Equals(group, StringComparison.OrdinalIgnoreCase) ||
+            name.StartsWith(group + "-", StringComparison.OrdinalIgnoreCase) ||
+            name.StartsWith(group + "_", StringComparison.OrdinalIgnoreCase) ||
+            name.StartsWith(group + " ", StringComparison.OrdinalIgnoreCase) ||
+            name.StartsWith(group + ":", StringComparison.OrdinalIgnoreCase) ||
+            name.StartsWith(group + "：", StringComparison.OrdinalIgnoreCase))
+            return name;
+        return $"{group} - {name}";
+    }
+
+    /// <summary>更新主界面右侧“当前测试 Module”和“当前测试项”的实时执行显示。</summary>
+    internal void UpdateActiveRunningStep(string moduleDisplay, TestItemDefinition item, string? stageGroup = null)
+    {
+        ActiveRunningModule = moduleDisplay;
+        var stepText = FormatActiveStepText(item, stageGroup);
+        CurrentItemText = stepText;
+        var idPart = !string.IsNullOrWhiteSpace(item.Id) &&
+                     !stepText.Contains(item.Id, StringComparison.OrdinalIgnoreCase)
+            ? $" ({item.Id})"
+            : "";
+        CurrentItemToolTip = string.IsNullOrWhiteSpace(moduleDisplay)
+            ? $"{stepText}{idPart}"
+            : $"{moduleDisplay}：{stepText}{idPart}";
+    }
+
+    internal void ClearActiveRunningStep()
+    {
+        ActiveRunningModule = "";
+        CurrentItemText = "";
+        CurrentItemToolTip = "";
+    }
 
     public string VersionBadgeText => SoftwareVersionBadge;
 
@@ -160,11 +204,13 @@ public partial class MainViewModel : ObservableObject
         : OverallText is "FAIL" or "ERROR" or "ABORT" ? Loc.F("Status.TestFail", FailCount, PassCount)
         : Loc.T("Status.ReadyBanner");
 
+    [ObservableProperty, NotifyPropertyChangedFor(nameof(Module1TabStatus))] private bool _hasRunningFailWarning;
+
     public TestStatus Module1TabStatus => IsDv && Stations.Count > 0 ? Stations[0].ModuleTabStatus
-        : IsRunning ? TestStatus.Running
+        : IsRunning ? (HasRunningFailWarning ? TestStatus.Warn : TestStatus.Running)
         : FailCount > 0 || OverallText is "FAIL" or "ERROR" or "ABORT" ? TestStatus.Fail
-        : PassCount > 0 ? TestStatus.Pass
-        : TestStatus.Warn;
+        : PassCount > 0 && OverallText == "PASS" ? TestStatus.Pass
+        : TestStatus.NotRun;
     [ObservableProperty] private string _runInfoText = "";
     [ObservableProperty] private string _loopCountText = "1";
     [ObservableProperty] private string _loopDurationText = "0";
@@ -303,6 +349,8 @@ public partial class MainViewModel : ObservableObject
         Monitor.SetPollingContext(value == MonitorTabIndex, IsRunning);
         if (IsDv && value >= 0 && value < Stations.Count && !ReferenceEquals(SelectedStation, Stations[value]))
             SelectedStation = Stations[value];
+        if (value == HistoryTabIndex)
+            RefreshHistory();
     }
 
     [RelayCommand] private void ShowWaveformTab() => SelectedTab = SelectedTab == MonitorTabIndex ? (IsDv ? StationTabIndex : DefaultTab) : MonitorTabIndex;
@@ -546,7 +594,7 @@ public partial class MainViewModel : ObservableObject
             if (Project.ParamOverrides.TryGetValue(item.Id, out var overrides))
                 item.Params = (JsonObject)overrides.DeepClone();
 
-        foreach (var oldLeaf in AllLeaves()) oldLeaf.CheckedChanged -= OnTreeLeafCheckedChanged;
+        foreach (var oldNode in AllTreeNodes()) oldNode.CheckedChanged -= OnTreeLeafCheckedChanged;
         Nodes.Clear();
         _nodeById = new Dictionary<string, TestNodeViewModel>();
         var selected = Project.SelectedItems.Count > 0 ? Project.SelectedItems.ToHashSet() : null;
@@ -554,9 +602,11 @@ public partial class MainViewModel : ObservableObject
         foreach (var (title, items) in roots)
         {
             var root = new TestNodeViewModel(NodeKind.Category, title) { IsExpanded = true };
+            root.CheckedChanged += OnTreeLeafCheckedChanged;
             foreach (var group in items.GroupBy(i => i.Group))
             {
                 var groupNode = new TestNodeViewModel(NodeKind.Group, group.Key, root) { IsExpanded = expandGroups };
+                groupNode.CheckedChanged += OnTreeLeafCheckedChanged;
                 foreach (var item in group)
                 {
                     var node = new TestNodeViewModel(NodeKind.Item, item.Name, groupNode, item) { RunCommand = RunTreeNodesCommand };
@@ -592,7 +642,21 @@ public partial class MainViewModel : ObservableObject
     private void OnTreeLeafCheckedChanged()
     {
         MarkProjectDirty();
+        RefreshSidebarSelectionVisibility();
         if (IsDv && !_loading && !IsRunning) RefreshStationSteps();
+    }
+
+    private IEnumerable<TestNodeViewModel> AllTreeNodes()
+    {
+        foreach (var root in Nodes)
+        {
+            yield return root;
+            foreach (var group in root.Children)
+            {
+                yield return group;
+                foreach (var leaf in group.Children) yield return leaf;
+            }
+        }
     }
 
     private IEnumerable<TestNodeViewModel> AllLeaves() => Nodes.SelectMany(n => n.Leaves());
@@ -602,6 +666,7 @@ public partial class MainViewModel : ObservableObject
     {
         foreach (var n in Nodes) n.IsChecked = true;
         if (Nodes.Count > 0) MarkProjectDirty();
+        RefreshSidebarSelectionVisibility();
         if (IsDv && !_loading && !IsRunning) RefreshStationSteps();
     }
 
@@ -610,6 +675,7 @@ public partial class MainViewModel : ObservableObject
     {
         foreach (var n in Nodes) n.IsChecked = false;
         if (Nodes.Count > 0) MarkProjectDirty();
+        RefreshSidebarSelectionVisibility();
         if (IsDv && !_loading && !IsRunning) RefreshStationSteps();
     }
 
@@ -619,6 +685,7 @@ public partial class MainViewModel : ObservableObject
         foreach (var leaf in AllLeaves()) leaf.SetCheckedSilently(leaf.Definition!.DefaultSelected);
         foreach (var n in Nodes) n.RefreshUpwards();
         if (Nodes.Count > 0) MarkProjectDirty();
+        RefreshSidebarSelectionVisibility();
         if (IsDv && !_loading && !IsRunning) RefreshStationSteps();
     }
 
@@ -765,7 +832,22 @@ public partial class MainViewModel : ObservableObject
     partial void OnIsRunningChanged(bool value)
     {
         RefreshRunNodeCommand();
+        ExportHistoryPdfCommand.NotifyCanExecuteChanged();
+        ResetRunningLedCommand.NotifyCanExecuteChanged();
         Monitor.SetPollingContext(SelectedTab == MonitorTabIndex, value);
+    }
+
+    private bool CanResetRunningLed() => IsRunning;
+
+    /// <summary>测试运行中将所有工位的状态灯告警复位为蓝色（不影响实际 FAIL 计数与最终判定）。</summary>
+    [RelayCommand(CanExecute = nameof(CanResetRunningLed))]
+    private void ResetRunningLed()
+    {
+        if (!IsRunning) return;
+        HasRunningFailWarning = false;
+        foreach (var station in Stations)
+            station.ResetRunningLed();
+        Info("INFO", "Reset running status LEDs to blue for all stations.");
     }
 
     /// <summary>右键菜单或参数窗口中的单项运行。</summary>
@@ -777,7 +859,7 @@ public partial class MainViewModel : ObservableObject
     }
 
     private async Task RunRoundsAsync(RunMode mode, IReadOnlyList<TestItemDefinition> items, int count, TimeSpan durationLimit,
-        StationViewModel? stationTarget = null)
+        StationViewModel? stationTarget = null, int startRound = 1)
     {
         var profile = SelectedProfile;
         if (profile is null || IsRunning || _loading || IsShuttingDown) return;
@@ -797,6 +879,9 @@ public partial class MainViewModel : ObservableObject
         }
 
         var sequence = items.Select(item => item.Clone()).ToList();
+        var effectiveStartRound = count > 0 ? Math.Clamp(startRound, 1, count) : Math.Max(1, startRound);
+        var plannedRounds = count > 0 ? Math.Max(1, count - effectiveStartRound + 1) : 0;
+        var runStartedAt = DateTime.Now;
         using var cancellation = new CancellationTokenSource();
         var completion = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         _runCancellation = cancellation;
@@ -808,7 +893,7 @@ public partial class MainViewModel : ObservableObject
             ? $"{stationTarget.DisplayName} · {Loc.T(sequence.Count == 1 ? "Run.SingleItem" : "Run.SelectedItems")}"
             : dv ? Loc.T("Run.SixModuleParallel") : RunModeLabel(mode, Project.TestKind.ToString());
         var description = $"{modeLabel} · {profile.DisplayName}";
-        var looping = count != 1 || durationLimit > TimeSpan.Zero;
+        var looping = plannedRounds != 1 || count == 0 || durationLimit > TimeSpan.Zero || effectiveStartRound > 1;
         var batchId = looping ? Guid.NewGuid() : Guid.Empty;
         var finished = 0;
         var passed = 0;
@@ -823,8 +908,11 @@ public partial class MainViewModel : ObservableObject
         IsPaused = false;
         CanPause = false;
         OverallText = "Running";
+        PassCount = FailCount = WarnCount = 0;
+        HasRunningFailWarning = false;
+        foreach (var station in Stations) station.ResetRunningLed();
         RunInfoText = Loc.F("Run.Preparing", description);
-        ExportReportCommand.NotifyCanExecuteChanged();
+        ExportHistoryPdfCommand.NotifyCanExecuteChanged();
         if (dv && SelectedTab > StationTabIndex) SelectedTab = DefaultTab;
         else if (!dv && SelectedTab > StationTabIndex) SelectedTab = DefaultTab;
         try
@@ -860,9 +948,9 @@ public partial class MainViewModel : ObservableObject
             }
 
             if (looping)
-                Info("INFO", $"Starting loop test. Batch {batchId:N}, round limit {(count == 0 ? "Unlimited" : count)}, duration limit {(durationLimit == TimeSpan.Zero ? "Unlimited" : $"{durationLimit.TotalMinutes:0.###} min")}");
+                Info("INFO", $"Starting loop test. Batch {batchId:N}, start round {effectiveStartRound}, round limit {(count == 0 ? "Unlimited" : count)}, duration limit {(durationLimit == TimeSpan.Zero ? "Unlimited" : $"{durationLimit.TotalMinutes:0.###} min")}");
             elapsed.Start();
-            BeginBatchProgress(elapsed, count, durationLimit, sequence.Count, dv);
+            BeginBatchProgress(elapsed, count, durationLimit, sequence.Count, dv, effectiveStartRound);
             var logStations = dv
                 ? _runStations.Select(s => new CycleStation(
                     s.Index,
@@ -877,15 +965,15 @@ public partial class MainViewModel : ObservableObject
             {
                 ct.ThrowIfCancellationRequested();
                 // 在派发下一轮之前复查时长，避免界面调度跨过截止时间后再开一轮。
-                if (finished > 0 && (count > 0 && finished >= count || durationLimit > TimeSpan.Zero && elapsed.Elapsed >= durationLimit))
+                if (finished > 0 && (plannedRounds > 0 && finished >= plannedRounds || durationLimit > TimeSpan.Zero && elapsed.Elapsed >= durationLimit))
                 {
                     limitReached = true;
-                    limitReason = count > 0 && finished >= count
+                    limitReason = plannedRounds > 0 && finished >= plannedRounds
                         ? ("Round limit reached", Loc.T("Run.RoundLimitReached"))
                         : ("Duration limit reached", Loc.T("Run.DurationLimitReached"));
                     break;
                 }
-                _batchRound = checked(finished + 1);
+                _batchRound = checked(effectiveStartRound + finished);
                 _batchSingleDone = 0;
                 var cycle = looping ? new TestCycle(batchId, _batchRound, count)
                 {
@@ -898,6 +986,13 @@ public partial class MainViewModel : ObservableObject
                 lastRuns = dv
                     ? await RunStationsRoundAsync(manager!, profile, sequence, ct, cycle, stationTarget)
                     : await RunSingleRoundAsync(profile, sequence, mode, ct, cycle);
+                if (!dv)
+                    foreach (var run in lastRuns) CountFinalResult(run);
+                if (lastRuns.Count > 0)
+                {
+                    _lastBatchRuns = lastRuns.ToList();
+                    _lastRun = SelectedStation?.LastRun ?? lastRuns[0];
+                }
                 finished++;
                 unsavedRuns += lastRuns.Count(run => !string.IsNullOrEmpty(run.PersistenceError));
                 var roundAborted = lastRuns.Any(run => run.Aborted);
@@ -947,10 +1042,22 @@ public partial class MainViewModel : ObservableObject
                 {
                     activeLog.Close(CurrentEnvironmentReading);
                     if (savedLogDir.Length > 0) CycleLogDirText = savedLogDir;
+                    if (activeLog.LvdsImagesArchived > 0)
+                        Info("INFO", $"Archived {activeLog.LvdsImagesArchived} LVDS capture image(s) into the test data folder");
                 }
                 catch (Exception e)
                 {
                     Info("ERROR", "Failed to finalize test data log: " + e.Message);
+                }
+                // PDF 文档日志放到断电、复位继电器并结束“测试中”状态之后再在后台生成（见本方法末尾）
+            }
+            if (ct.IsCancellationRequested && lastRuns is null)
+            {
+                var earlyAborted = PersistEarlyAbortedRuns(profile, dv, mode, runStartedAt, effectiveStartRound, count, stationTarget);
+                if (earlyAborted.Count > 0)
+                {
+                    _lastBatchRuns = earlyAborted;
+                    _lastRun = SelectedStation?.LastRun ?? earlyAborted[0];
                 }
             }
             try
@@ -961,7 +1068,7 @@ public partial class MainViewModel : ObservableObject
                 var logNote = savedLogDir.Length > 0 ? Loc.F("Run.DataDirSuffix", savedLogDir) : "";
                 if (looping)
                 {
-                    var rounds = count > 0 ? $"{finished} / {count}" : finished.ToString();
+                    var rounds = plannedRounds > 0 ? $"{finished} / {plannedRounds}" : finished.ToString();
                     var failed = finished - passed - aborted - skipped;
                     RunInfoText = Loc.F("Run.LoopFinishedSummary", rounds, persistenceNote, passed, failed, aborted) +
                                   (skipped > 0 ? Loc.F("Run.SkippedSuffix", skipped) : "") + $" · {duration}" +
@@ -1022,12 +1129,12 @@ public partial class MainViewModel : ObservableObject
                     IsRunning = false;
                     IsPaused = false;
                     CanPause = false;
-                    CurrentItemText = "";
+                    ClearActiveRunningStep();
                     try
                     {
                         ClearCurrentSelections();
                         RefreshHistory();
-                        ExportReportCommand.NotifyCanExecuteChanged();
+                        ExportHistoryPdfCommand.NotifyCanExecuteChanged();
                         EndBatchProgress(limitReached);
                     }
                     finally
@@ -1035,23 +1142,140 @@ public partial class MainViewModel : ObservableObject
                         _runCancellation = null;
                         _runCompletion = null;
                         completion.TrySetResult();
+                        // 硬件已断电、界面已退出“测试中”：后台生成 PDF 文档日志，不阻塞断电，也不占用下一次测试
+                        StartBackgroundPdfExport(savedLogDir);
                     }
                 }
             }
         }
     }
 
+    /// <summary>在引擎尚未产出运行记录即被手动停止时，为本次参与测试的目标落库一条 ABORT 历史记录。</summary>
+    private List<RunRecord> PersistEarlyAbortedRuns(
+        ProductProfile profile,
+        bool dv,
+        RunMode mode,
+        DateTime started,
+        int round,
+        int totalRounds,
+        StationViewModel? stationTarget)
+    {
+        var ended = DateTime.Now;
+        var saved = new List<RunRecord>();
+        var batchId = Guid.NewGuid();
+        var cycle = totalRounds > 1 || round > 1 ? new TestCycle(batchId, Math.Max(1, round), Math.Max(0, totalRounds)) : null;
+
+        if (dv)
+        {
+            var targets = stationTarget is not null
+                ? new List<StationViewModel> { stationTarget }
+                : (_runStations.Count > 0 ? _runStations : Stations.Where(s => s.Enabled).ToList());
+            foreach (var st in targets)
+            {
+                var run = new RunRecord
+                {
+                    ProductId = profile.Id,
+                    ProductName = profile.DisplayName,
+                    Mode = mode,
+                    Cycle = cycle,
+                    TestKind = nameof(TestKind.DV),
+                    Station = st.Name,
+                    Operator = Project.Operator,
+                    Mis = ResolveStationDut(st.Index),
+                    SoftwareVersion = VersionBadgeText,
+                    SdkVersion = Project.SdkVersion,
+                    Mcm6cVersion = Project.Mcm6cVersion,
+                    Simulated = Project.UseSimulation,
+                    StartTime = started,
+                    EndTime = ended,
+                    Aborted = true,
+                    Results =
+                    [
+                        new TestResult
+                        {
+                            ItemId = "run.aborted",
+                            Name = "Operator Stop",
+                            Category = TestCategory.DV,
+                            Group = "System",
+                            Status = TestStatus.Aborted,
+                            Message = "Aborted by operator",
+                            StartTime = ended,
+                        },
+                    ],
+                };
+                try
+                {
+                    Store.SaveRun(run);
+                    run.Persisted = true;
+                }
+                catch (Exception e)
+                {
+                    run.PersistenceError = e.Message;
+                    Info("ERROR", "Could not save aborted test record: " + e.Message);
+                }
+                st.LastRun = run;
+                saved.Add(run);
+            }
+        }
+        else
+        {
+            var run = new RunRecord
+            {
+                ProductId = profile.Id,
+                ProductName = profile.DisplayName,
+                Mode = mode,
+                Cycle = cycle,
+                TestKind = Project.TestKind.ToString(),
+                Station = "",
+                Operator = Project.Operator,
+                Mis = ResolveStationDut(0),
+                SoftwareVersion = VersionBadgeText,
+                SdkVersion = Project.SdkVersion,
+                Mcm6cVersion = Project.Mcm6cVersion,
+                Simulated = Project.UseSimulation,
+                StartTime = started,
+                EndTime = ended,
+                Aborted = true,
+                Results =
+                [
+                    new TestResult
+                    {
+                        ItemId = "run.aborted",
+                        Name = "Operator Stop",
+                        Category = TestCategory.EE,
+                        Group = "System",
+                        Status = TestStatus.Aborted,
+                        Message = "Aborted by operator",
+                        StartTime = ended,
+                    },
+                ],
+            };
+            try
+            {
+                Store.SaveRun(run);
+                run.Persisted = true;
+            }
+            catch (Exception e)
+            {
+                run.PersistenceError = e.Message;
+                Info("ERROR", "Could not save aborted test record: " + e.Message);
+            }
+            saved.Add(run);
+        }
+        return saved;
+    }
+
     private async Task<IReadOnlyList<RunRecord>> RunSingleRoundAsync(ProductProfile profile,
         IReadOnlyList<TestItemDefinition> items, RunMode mode, CancellationToken ct, TestCycle? cycle)
     {
         foreach (var item in items)
-            if (_nodeById.TryGetValue(item.Id, out var node)) node.Status = TestStatus.NotRun;
+            if (FindSidebarLeafNode(item.Id) is { } node) node.Status = TestStatus.NotRun;
         foreach (var n in Nodes) n.RefreshGroupStatus();
+        _cyclePrepareGroupNode?.RefreshGroupStatus();
         Results.Clear();
         SingleTraceRows.Clear();
         _singleTraceRowCounter = 0;
         SelectedResult = null;
-        PassCount = FailCount = WarnCount = 0;
         UpdateBatchProgress();
         CanPause = true;
         CaptureSelection();
@@ -1062,7 +1286,7 @@ public partial class MainViewModel : ObservableObject
         var project = CreateRunProjectSnapshot();
         try
         {
-            var run = await Task.Run(() => Engine.RunAsync(profile, project, items, mode, cancellationToken: ct, cycle: cycle), ct);
+            var run = await Task.Run(() => Engine.RunAsync(profile, project, items, mode, cancellationToken: ct, cycle: cycle), CancellationToken.None);
             _lastRun = run;
             return [run];
         }
@@ -1071,16 +1295,17 @@ public partial class MainViewModel : ObservableObject
             await DrainRunUiUpdatesAsync();
             IsPaused = false;
             CanPause = false;
-            CurrentItemText = "";
+            ClearActiveRunningStep();
             ClearCurrentSelections();
         }
     }
 
     private void OnItemStarted(TestItemDefinition item)
     {
-        CurrentItemText = $"{item.Id}  {item.Name}";
+        if (!IsDv)
+            UpdateActiveRunningStep("Module 1", item);
         ClearCurrentSelections();
-        if (_nodeById.TryGetValue(item.Id, out var node))
+        if (FindSidebarLeafNode(item.Id) is { } node)
         {
             node.Status = TestStatus.Running;
             node.IsCurrent = true;
@@ -1090,18 +1315,19 @@ public partial class MainViewModel : ObservableObject
                 node.Parent.IsCurrent = true;
                 SidebarGroupActivated?.Invoke(node.Parent);
             }
-            node.Parent?.Parent?.RefreshGroupStatus();
+            RefreshLeafGroups(node);
         }
     }
 
     private void OnItemFinished(TestItemDefinition item, TestResult result)
     {
         if (result.Status != TestStatus.Aborted) _batchSingleDone++;
+        if (result.Status is TestStatus.Fail or TestStatus.Error) HasRunningFailWarning = true;
         UpdateBatchProgress();
-        if (_nodeById.TryGetValue(item.Id, out var node))
+        if (FindSidebarLeafNode(item.Id) is { } node)
         {
             node.Status = result.Status;
-            node.Parent?.Parent?.RefreshGroupStatus();
+            RefreshLeafGroups(node);
         }
         var row = new ResultRow { Index = Results.Count + 1, Result = result };
         if (Results.Count >= StationViewModel.MaxResultRows) Results.RemoveAt(0);
@@ -1123,10 +1349,16 @@ public partial class MainViewModel : ObservableObject
             SingleTraceRows.Add(trace);
         _ = PollLiveTelemetryAsync();
         if (SelectedResult is null) SelectedResult = row;
-        switch (result.Status)
+    }
+
+    /// <summary>单机模式：每轮结束按整轮结果计入一次 PASS / FAIL / WARN（ABORT 不计）。</summary>
+    private void CountFinalResult(RunRecord run)
+    {
+        switch (run.Aborted ? "ABORT" : run.Overall)
         {
-            case TestStatus.Pass: PassCount++; break;
-            case TestStatus.Fail or TestStatus.Error: FailCount++; break;
+            case "PASS": PassCount++; break;
+            case "FAIL" or "ERROR": FailCount++; break;
+            case "ABORT" or null or "": break;
             default: WarnCount++; break;
         }
     }
@@ -1203,28 +1435,70 @@ public partial class MainViewModel : ObservableObject
         }
     }
 
-    private bool CanExport() => _lastRun is not null && !IsRunning;
+    private bool CanExport() => !IsRunning;
 
     [RelayCommand(CanExecute = nameof(CanExport))]
-    private void ExportReport()
+    private async Task ExportHistoryPdfAsync()
     {
-        if (_lastRun is null) return;
+        if (IsRunning) return;
+        if (SelectedHistory is null)
+        {
+            MessageBox.Show(Loc.T("Report.SelectHistoryFirst"), Loc.T("Report.ExportTitle"), MessageBoxButton.OK, MessageBoxImage.Information);
+            return;
+        }
+        var loaded = Store.LoadRun(SelectedHistory.RunId);
+        if (loaded is null) return;
+        var outputDir = ReportService.ResolveDirectory(Project.ReportDirectory);
+        await ExportRunRecordsAsync([loaded], outputDir, pdf: true, excel: false);
+    }
+
+    private async Task ExportRunRecordsAsync(IReadOnlyList<RunRecord> runs, string outputDir, bool pdf, bool excel)
+    {
         try
         {
-            var files = ReportService.Export(_lastRun, ReportService.ResolveDirectory(Project.ReportDirectory), Project.ReportPdf, Project.ReportExcel);
-            foreach (var f in files) Info("INFO", "Report exported: " + f);
-            if (files.Count == 0) Info("WARN", "Select at least one report format in Project Settings.");
+            var files = await Task.Run(() =>
+            {
+                var exported = new List<string>();
+                foreach (var run in runs)
+                    exported.AddRange(ReportService.Export(run, outputDir, pdf, excel));
+                return exported;
+            });
+            NotifyExportSuccess(files, outputDir);
         }
         catch (Exception e)
         {
             Info("ERROR", "Could not export report: " + e.Message);
+            MessageBox.Show(Loc.F("Report.ExportFailedBody", e.Message), Loc.T("Report.ExportTitle"), MessageBoxButton.OK, MessageBoxImage.Error);
         }
+    }
+
+    private void NotifyExportSuccess(IReadOnlyList<string> files, string outputDir)
+    {
+        if (files.Count == 0)
+        {
+            Info("WARN", "Select at least one report format in Project Settings.");
+            return;
+        }
+        foreach (var f in files) Info("INFO", "Report exported: " + f);
+        RunInfoText = $"Report exported ({files.Count}): {Path.GetFileName(files[0])}";
+        var preview = string.Join("\n", files.Take(8).Select(Path.GetFileName));
+        if (files.Count > 8) preview += $"\n... (+{files.Count - 8})";
+        var open = MessageBox.Show(
+            Loc.F("Report.ExportSuccessBody", files.Count, outputDir, preview),
+            Loc.T("Report.ExportTitle"),
+            MessageBoxButton.YesNo,
+            MessageBoxImage.Information,
+            MessageBoxResult.Yes);
+        if (open == MessageBoxResult.Yes)
+            OpenDirectoryInExplorer(outputDir, "report folder");
     }
 
     private TestProject CreateRunProjectSnapshot()
     {
         var project = Project.Clone();
-        // 自动导出的 PDF/Excel 汇总放进本次模板运行目录下的 Reports 子目录，避免与顶层时间戳模板目录混杂
+        // 测试结束只生成 PDF_Log 下按测试项汇总的 PDF 文档日志；不再按工位生成 Reports\*_Station-N.pdf / .xlsx 报告
+        project.ReportPdf = false;
+        project.ReportExcel = false;
         if (_activeRunLog is { } activeLog)
             project.ReportDirectory = Path.Combine(activeLog.Directory, "Reports");
         return project;
@@ -1272,16 +1546,16 @@ public partial class MainViewModel : ObservableObject
         var run = Store.LoadRun(SelectedHistory.RunId);
         if (run is null) return;
         _lastRun = run;
+        _lastBatchRuns = [run];
         Results.Clear();
         foreach (var r in run.Results) Results.Add(new ResultRow { Index = Results.Count + 1, Result = r });
         SelectedResult = Results.FirstOrDefault();
-        PassCount = run.PassCount;
-        FailCount = run.FailCount;
-        WarnCount = run.Results.Count - run.PassCount - run.FailCount;
-        OverallText = run.Overall;
+        PassCount = FailCount = WarnCount = 0;
+        CountFinalResult(run);
+        OverallText = run.Aborted ? "ABORT" : run.Overall;
         RunInfoText = $"{Loc.T("Run.HistoryPrefix")} · {run.ProductName} · {RunModeLabel(run.Mode, run.TestKind)}{(string.IsNullOrEmpty(run.Station) ? "" : " · " + run.Station)}{(run.Cycle is null ? "" : $" · {RoundLabel(run.Cycle)}")} · {run.StartTime:yyyy-MM-dd HH:mm:ss}";
-        SelectedTab = ResultsTabIndex;
-        ExportReportCommand.NotifyCanExecuteChanged();
+        // 测试结果页已移除：停留在历史记录页，加载的记录用于导出 PDF
+        ExportHistoryPdfCommand.NotifyCanExecuteChanged();
     }
 
     // ============================ 工程设置绑定 ============================
@@ -1504,6 +1778,8 @@ public partial class MainViewModel : ObservableObject
                 }
             },
             status => RunInfoText = status);
+        // 硬件已断电：再等后台 PDF 文档日志写完，避免退出时留下半成品
+        await WaitForPdfExportsAsync(TimeSpan.FromMinutes(3));
         _memoryWatchdog.Dispose();
         StopEthStatusPolling();
         StopTempPolling();

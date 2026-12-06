@@ -345,13 +345,58 @@ public partial class StationViewModel : ObservableObject
     [ObservableProperty, NotifyPropertyChangedFor(nameof(ModuleTabStatus))] private int _failCount;
     [ObservableProperty, NotifyPropertyChangedFor(nameof(ModuleTabStatus))] private int _warnCount;
 
-    /// <summary>Module 页签 LED 状态（未启用灰，待机黄，运行中蓝，通过绿，失败红）。</summary>
+    // 按“工位 × 轮次”统计的最终结果次数：一轮里任一项失败记 FAIL，全部通过记 PASS，没有通过项也没有失败项记 WARN。
+    // 与上面的测试项计数分开，跨轮累计；只在重新载入步骤（新一批测试开始）时清零。
+    [ObservableProperty, NotifyPropertyChangedFor(nameof(ModuleTabStatus))] private int _finalPassCount;
+    [ObservableProperty, NotifyPropertyChangedFor(nameof(ModuleTabStatus))] private int _finalFailCount;
+    [ObservableProperty] private int _finalWarnCount;
+    [ObservableProperty, NotifyPropertyChangedFor(nameof(ModuleTabStatus))] private bool _hasRunningFailWarning;
+    private bool _roundHasResult, _roundHasPass, _roundHasFail;
+
+    /// <summary>按整轮结果文字计入一次最终结果（PASS / FAIL / ERROR 计入，ABORT 不计，其余记 WARN）。</summary>
+    public void CountFinalResult(string? overall)
+    {
+        ClearRoundFlags();
+        switch (overall)
+        {
+            case "PASS": FinalPassCount++; break;
+            case "FAIL" or "ERROR": FinalFailCount++; break;
+            case "ABORT" or "Running" or "—" or null or "": break;
+            default: FinalWarnCount++; break;
+        }
+    }
+
+    /// <summary>循环测试：一轮结束时按本轮测试项结果计入一次最终结果。中止的未完成轮次只在已出现失败时记 FAIL。</summary>
+    public void CommitRoundResult(bool aborted)
+    {
+        if (_roundHasResult)
+        {
+            if (_roundHasFail) FinalFailCount++;
+            else if (aborted) { }
+            else if (_roundHasPass) FinalPassCount++;
+            else FinalWarnCount++;
+        }
+        ClearRoundFlags();
+    }
+
+    public void ResetFinalCounts()
+    {
+        FinalPassCount = FinalFailCount = FinalWarnCount = 0;
+        HasRunningFailWarning = false;
+        ClearRoundFlags();
+    }
+
+    /// <summary>测试运行中复位该工位状态灯告警（恢复为蓝色），不影响真实 FAIL 计数与最终判定。</summary>
+    public void ResetRunningLed() => HasRunningFailWarning = false;
+
+    private void ClearRoundFlags() => _roundHasResult = _roundHasPass = _roundHasFail = false;
+
+    /// <summary>Module 页签 LED 状态（未开始/未启用灰，测试中蓝，测试中出现 FAIL 变黄，结束 PASS 绿，结束 FAIL 红）。</summary>
     public TestStatus ModuleTabStatus => !Enabled ? TestStatus.NotRun
-        : IsBusy ? TestStatus.Running
-        : FailCount > 0 || Overall is "FAIL" or "ERROR" or "ABORT" ? TestStatus.Fail
-        : Done > 0 && Overall == "PASS" ? TestStatus.Pass
-        : Done > 0 && WarnCount > 0 ? TestStatus.Warn
-        : TestStatus.Warn;
+        : IsBusy ? (HasRunningFailWarning ? TestStatus.Warn : TestStatus.Running)
+        : FailCount > 0 || FinalFailCount > 0 || Overall is "FAIL" or "ERROR" or "ABORT" ? TestStatus.Fail
+        : (Done > 0 || FinalPassCount > 0) && Overall == "PASS" ? TestStatus.Pass
+        : TestStatus.NotRun;
 
     /// <summary>启用状态变化（用于刷新汇总）。</summary>
     public event Action? EnabledChanged;
@@ -481,6 +526,7 @@ public partial class StationViewModel : ObservableObject
             StepCells.Add(cell);
             _cellById[item.Id] = cell;
         }
+        ResetFinalCounts();
         Reset();
     }
 
@@ -509,6 +555,7 @@ public partial class StationViewModel : ObservableObject
         Mis = "—";
         Overall = "—";
         PassCount = FailCount = WarnCount = 0;
+        ClearRoundFlags();
         foreach (var cell in StepCells)
         {
             cell.Status = TestStatus.NotRun;
@@ -622,8 +669,17 @@ public partial class StationViewModel : ObservableObject
         switch (result.Status)
         {
             case TestStatus.Pass: PassCount++; break;
-            case TestStatus.Fail or TestStatus.Error: FailCount++; break;
+            case TestStatus.Fail or TestStatus.Error:
+                FailCount++;
+                HasRunningFailWarning = true;
+                break;
             default: WarnCount++; break;
+        }
+        if (result.Status != TestStatus.Aborted)
+        {
+            _roundHasResult = true;
+            if (result.Status == TestStatus.Pass) _roundHasPass = true;
+            else if (result.Status is TestStatus.Fail or TestStatus.Error) _roundHasFail = true;
         }
         if (_cellById.TryGetValue(item.Id, out var cell))
         {
@@ -706,6 +762,7 @@ public partial class StationViewModel : ObservableObject
             ? M57.App.Localization.Loc.F("Status.ResultNotSaved", run.PersistenceError)
             : M57.App.Localization.Loc.T(run.Aborted ? "Status.RoundAborted" : "Status.RoundFinished");
         Overall = run.Overall;
+        CountFinalResult(run.Aborted ? "ABORT" : run.Overall);
         if (!string.IsNullOrEmpty(run.Mis)) Mis = run.Mis;
     }
 

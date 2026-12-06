@@ -13,6 +13,9 @@ public sealed record RunSummary(string RunId, string Product, string Mode, strin
 {
     public string CycleText { get; init; } = "";
     public string Station { get; init; } = "";
+    public bool Aborted { get; init; }
+    /// <summary>界面展示的结论词：手动中止或触发中止的运行显示 ABORT，其余保持原始 Overall。</summary>
+    public string VerdictDisplay => Aborted ? "ABORT" : Overall;
 }
 
 /// <summary>测试结果数据库（SQLite）：每次执行一条 runs 记录，逐项结果存入 results；长周期自动按条数上限裁剪并截断 WAL。</summary>
@@ -224,13 +227,23 @@ public class ResultStore
                     CASE WHEN json_extract(json, '$.cycle.totalRounds') = 0 THEN
                         CAST(json_extract(json, '$.cycle.round') AS TEXT)
                     ELSE json_extract(json, '$.cycle.round') || ' / ' || json_extract(json, '$.cycle.totalRounds') END
-                END, CASE WHEN json_valid(json) THEN json_extract(json, '$.station') END
+                END,
+                CASE WHEN json_valid(json) THEN json_extract(json, '$.station') END,
+                CASE WHEN json_valid(json) THEN json_extract(json, '$.aborted') END
             FROM runs ORDER BY start_time DESC LIMIT $limit
             """;
         cmd.Parameters.AddWithValue("$limit", limit);
         using var reader = cmd.ExecuteReader();
         while (reader.Read())
         {
+            var aborted = !reader.IsDBNull(14) && reader.GetValue(14) switch
+            {
+                long l => l != 0,
+                int i => i != 0,
+                bool b => b,
+                string s => s.Equals("true", StringComparison.OrdinalIgnoreCase) || s == "1",
+                _ => false,
+            };
             list.Add(new RunSummary(reader.GetString(0), reader.GetString(1), reader.GetString(2), reader.GetString(3),
                 reader.GetString(4),
                 ParseTimestamp(reader.IsDBNull(5) ? null : reader.GetString(5)),
@@ -239,6 +252,7 @@ public class ResultStore
             {
                 CycleText = reader.IsDBNull(12) ? "" : reader.GetString(12),
                 Station = reader.IsDBNull(13) ? "" : reader.GetString(13),
+                Aborted = aborted,
             });
         }
         return list;

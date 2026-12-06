@@ -127,6 +127,8 @@ public sealed partial class ScriptLabViewExecutor : ITestExecutor
             if (power is null)
                 throw new TestSetupException("Configure a programmable power supply to set its voltage.");
             await power.SetVoltageAsync(volts, ct).ConfigureAwait(false);
+            // 与共享电源一致：设好电压后打开输出，未加载电源脚本时 DUT 才会上电
+            await power.SetOutputAsync(true, ct).ConfigureAwait(false);
             if (!ctx.Simulated && item.Params.GetString("src_sheet") is "BUB_Sleep_8V" or "BUB_Sleep_N")
                 await Task.Delay(500, ct).ConfigureAwait(false);
             result.Measurements.Add(Measurement.Number("Voltage setpoint", volts, "V", null, null, true));

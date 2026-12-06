@@ -175,8 +175,9 @@ public sealed class StationManager : IAsyncDisposable
             if (enabled.Count == 0) throw new TestSetupException("Enable at least one station");
             if (!project.UseSimulation)
             {
-                ValidateEcuAddresses(enabled, profile, project);
-                ValidateCollector(enabled, profile, project);
+                if (UsesGlobalEcuConnection(items))
+                    ValidateEcuAddresses(enabled, profile, project);
+                ValidateCollector(enabled, profile, project, items);
             }
 
             // 仿真：未启用的工位视为没有接 DUT
@@ -308,10 +309,21 @@ public sealed class StationManager : IAsyncDisposable
     /// 检查电流采集设置：通道名能否解析、启用的工位是否都落在采集模块的路数之内、
     /// 采集用的 CAN 通道是否和 DoCAN 诊断占用同一路。否则要跑到电流记录步骤才会 FAIL。
     /// </summary>
-    public static void ValidateCollector(IReadOnlyList<StationRuntime> stations, ProductProfile profile, TestProject project)
+    public static void ValidateCollector(IReadOnlyList<StationRuntime> stations, ProductProfile profile, TestProject project) =>
+        ValidateCollector(stations, profile, project, items: null);
+
+    /// <summary>
+    /// 按本次运行的测试项检查电流采集设置：仅当步骤实际会使用共享电流采集模块时校验采集器设置，
+    /// 仅当步骤实际会通过全局 <see cref="ToolingConfig.FkVciChannel"/> 建立 DoCAN 诊断连接时校验通道冲突。
+    /// <paramref name="items"/> 为 null 时按全量设置校验执行。
+    /// </summary>
+    public static void ValidateCollector(IReadOnlyList<StationRuntime> stations, ProductProfile profile, TestProject project,
+        IReadOnlyList<TestItemDefinition>? items)
     {
         var tooling = project.Tooling;
         if (!tooling.UseFkCollector) return;
+        if (items is not null && !UsesSharedCurrentCollector(items, profile)) return;
+
         (int Device, int Channel, int BindLocal) can;
         try { can = Comm.Fengke.FkVciCanAdapter.ParseChannel(tooling.CollectorChannel); }
         catch (ArgumentException e) { throw new TestSetupException("Invalid collector CAN channel setting: " + e.Message); }
@@ -332,12 +344,26 @@ public sealed class StationManager : IAsyncDisposable
         }
 
         if (!tooling.UseFkVci || !string.Equals(profile.Diag.Transport, "DoCAN", StringComparison.OrdinalIgnoreCase)) return;
+        if (items is not null && !UsesGlobalEcuConnection(items)) return;
+
         (int Device, int Channel, int BindLocal) diag;
         try { diag = Comm.Fengke.FkVciCanAdapter.ParseChannel(tooling.FkVciChannel); }
         catch (ArgumentException e) { throw new TestSetupException("Invalid FKVCI channel setting: " + e.Message); }
         if (diag.Device == can.Device && diag.Channel == can.Channel)
             throw new TestSetupException($"Current collection and DoCAN diagnostics both use CAN{can.Channel + 1} on {Comm.Fengke.FkVciCanAdapter.DeviceIps[can.Device]}. Assign separate channels.");
     }
+
+    private static bool UsesSharedCurrentCollector(IReadOnlyList<TestItemDefinition> items, ProductProfile profile) =>
+        profile.Currents.Count > 0 &&
+        items.Any(item => string.Equals(item.Executor, "instrument.current", StringComparison.OrdinalIgnoreCase));
+
+    private static bool UsesGlobalEcuConnection(IReadOnlyList<TestItemDefinition> items) =>
+        items.Any(item =>
+            ScriptDebugRunner.RequiresEcuConnection(item) ||
+            string.Equals(item.Executor, "doip.activation", StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(item.Executor, "dv.poweron", StringComparison.OrdinalIgnoreCase) ||
+            (string.Equals(item.Executor, SequenceConnection.Executor, StringComparison.OrdinalIgnoreCase) &&
+             !string.Equals(item.Command, "Agent", StringComparison.OrdinalIgnoreCase)));
 
     private static bool IsIpv4(string text) =>
         text.Count(c => c == '.') == 3 && System.Net.IPAddress.TryParse(text, out var address) &&

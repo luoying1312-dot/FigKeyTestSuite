@@ -101,14 +101,14 @@ public partial class MainViewModel
             : null;
     }
 
-    private void BeginBatchProgress(Stopwatch clock, int rounds, TimeSpan duration, int steps, bool dv)
+    private void BeginBatchProgress(Stopwatch clock, int rounds, TimeSpan duration, int steps, bool dv, int startRound = 1)
     {
         _batchClock = clock;
         _batchStartTime = DateTime.Now;
         _batchRoundLimit = rounds;
         _batchDurationLimit = duration;
         _batchSteps = steps;
-        _batchRound = 1;
+        _batchRound = Math.Max(1, startRound);
         _batchSingleDone = 0;
         _batchIsDv = dv;
         ResetLiveTelemetry();
@@ -124,7 +124,6 @@ public partial class MainViewModel
     {
         if (_batchClock is null) return;
         var elapsed = _batchClock.Elapsed;
-        var timeFraction = _batchDurationLimit > TimeSpan.Zero ? elapsed / _batchDurationLimit : 0.0;
         var elapsedText = FormatElapsed(elapsed);
         var hasTimeLimit = _batchDurationLimit > TimeSpan.Zero;
         var durationText = hasTimeLimit ? FormatElapsed(_batchDurationLimit) : "";
@@ -148,40 +147,46 @@ public partial class MainViewModel
         BatchPercent = CalculatePercent(done, total);
         BatchPercentText = $"{BatchPercent:0.0} %";
         BatchProgressText = Loc.F("Progress.BatchStep", timeText, roundText, done, total);
-        CurrentStepCounterText = $"{done} / {total}";
+        // “当前步骤”显示右侧“当前测试 Module”这一路的步数（如 78 / 916），
+        // 不再把 6 个 Module 的步数相加（原来显示 468 / 5496，和脚本步数对不上）。
+        var counterStation = _batchIsDv
+            ? _runStations.FirstOrDefault(s => s.DisplayName == ActiveRunningModule)
+              ?? (SelectedStation is { } selected && _runStations.Contains(selected) ? selected : _runStations.FirstOrDefault())
+            : null;
+        CurrentStepCounterText = counterStation is not null
+            ? $"{counterStation.Done} / {counterStation.Total}"
+            : $"{done} / {total}";
         StepTotalTimeText = hasTimeLimit ? FormatHourMin(_batchDurationLimit) : FormatHourMin(elapsed);
-        if (completed)
+        if (hasTimeLimit)
         {
-            EstimatedEndText = DateTime.Now.ToString("yyyy/MM/dd HH:mm:ss");
-            StepRemainingTimeText = "00:00:00";
-        }
-        else if (hasTimeLimit)
-        {
-            var rem = _batchDurationLimit - elapsed;
-            StepRemainingTimeText = FormatHourMin(rem > TimeSpan.Zero ? rem : TimeSpan.Zero);
-        }
-        else if (BatchPercent > 0 && BatchPercent < 100 && _batchStartTime is DateTime st)
-        {
-            var estTotal = TimeSpan.FromSeconds(elapsed.TotalSeconds / (BatchPercent / 100.0));
-            StepTotalTimeText = FormatHourMin(estTotal);
-            EstimatedEndText = (st + estTotal).ToString("yyyy/MM/dd HH:mm:ss");
-            var rem = estTotal - elapsed;
-            StepRemainingTimeText = FormatHourMin(rem > TimeSpan.Zero ? rem : TimeSpan.Zero);
+            if (completed)
+            {
+                EstimatedEndText = DateTime.Now.ToString("yyyy/MM/dd HH:mm:ss");
+                StepRemainingTimeText = "00:00:00";
+            }
+            else
+            {
+                if (_batchStartTime is DateTime st)
+                    EstimatedEndText = (st + _batchDurationLimit).ToString("yyyy/MM/dd HH:mm:ss");
+                var rem = _batchDurationLimit - elapsed;
+                StepRemainingTimeText = FormatHourMin(rem > TimeSpan.Zero ? rem : TimeSpan.Zero);
+            }
         }
         else
         {
-            StepRemainingTimeText = "00:00:00";
+            // 按次数（轮次）测试没有固定时长上限，按进度外推会导致预计结束时间大幅跳动，统一不显示
+            EstimatedEndText = "—";
+            StepRemainingTimeText = "—";
         }
 
         if (!completed && IsRunning)
             _ = PollLiveTelemetryAsync();
 
+        // 进度条按测试项判断：本轮已完成步数 / 本轮总步数（与“第 x / y 步”一致），每轮从 0 开始
         double CalculatePercent(int doneSteps, int totalSteps)
         {
             if (completed) return 100;
-            var stepFraction = totalSteps > 0 ? (double)doneSteps / totalSteps : 0.0;
-            var roundFraction = _batchRoundLimit > 0 ? (_batchRound - 1 + stepFraction) / _batchRoundLimit : 0.0;
-            return Math.Clamp(Math.Max(timeFraction, roundFraction) * 100, 0, 99);
+            return totalSteps > 0 ? Math.Clamp((double)doneSteps / totalSteps * 100, 0, 99.9) : 0;
         }
     }
 

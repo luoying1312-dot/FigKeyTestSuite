@@ -27,11 +27,27 @@ public static class ProfileFactory
     public static ProductProfile CreateL243() => new()
     {
         Id = L243,
-        DisplayName = "L243 DV",
-        Description = "L243 domain controller DV cycling (S32G gateway, SA8775 IDC, SA8650 ADAS). The sequence comes from the original bench workbook.",
+        DisplayName = OriginalWorkbookDisplayName,
+        Description = OriginalWorkbookDescription,
         CanChannelCount = 3,
         Diag = new DiagConfig { Transport = "DoCAN" },
     };
+
+    // 原有台架工作簿产品的界面名称。内部 Id 仍为 "L243"（台架配置 L243.bench.json 与已保存工程依赖它），
+    // 但界面、运行说明和报告文件名不再显示 L243。
+    public const string OriginalWorkbookDisplayName = "DV";
+    public const string OriginalWorkbookDescription = "Domain controller DV cycling. The sequence comes from the original bench workbook.";
+    private const string LegacyOriginalWorkbookDisplayName = "L243 DV";
+
+    /// <summary>旧版本写入 profiles\L243.profile.json 的默认名称 “L243 DV” 改为新名称；用户自己改过的名称保留。</summary>
+    public static void MigrateLegacyNames(ProductProfile profile)
+    {
+        if (!string.Equals(profile.Id, L243, StringComparison.OrdinalIgnoreCase)) return;
+        if (string.Equals(profile.DisplayName?.Trim(), LegacyOriginalWorkbookDisplayName, StringComparison.OrdinalIgnoreCase))
+            profile.DisplayName = OriginalWorkbookDisplayName;
+        if (profile.Description?.StartsWith("L243 domain controller", StringComparison.OrdinalIgnoreCase) == true)
+            profile.Description = OriginalWorkbookDescription;
+    }
 
     public static void EnsureDefaultProfiles(string directory)
     {

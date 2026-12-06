@@ -89,7 +89,7 @@ public partial class MainViewModel
         RunInfoText = "";
         CurrentItemText = "";
         _lastRun = null;
-        ExportReportCommand.NotifyCanExecuteChanged();
+        _lastBatchRuns.Clear();
     }
 
     /// <summary>把测试树当前的勾选状态写回工程。</summary>
@@ -341,12 +341,23 @@ public partial class MainViewModel
             leaf.IsCurrent = station is { IsBusy: true } && station.CurrentItemId == leaf.Id;
         }
         foreach (var n in Nodes) n.RefreshGroupStatus();
+        if (_cycleState is null)
+        {
+            // 按轮次运行时准备表步骤也会执行，切换工位时一并显示该工位的状态
+            foreach (var leaf in AuxLeaves())
+            {
+                leaf.Status = station is not null && station.ItemStatus.TryGetValue(leaf.Id, out var auxStatus) ? auxStatus : TestStatus.NotRun;
+                leaf.IsCurrent = station is { IsBusy: true } && station.CurrentItemId == leaf.Id;
+            }
+            _cyclePrepareGroupNode?.RefreshGroupStatus();
+            _cycleSleepGroupNode?.RefreshGroupStatus();
+        }
         foreach (var grp in FunctionGroups) { grp.IsCurrent = false; grp.RuntimeBadge = ""; }
         foreach (var grp in SidebarFunctionGroups) { grp.IsCurrent = false; grp.RuntimeBadge = ""; }
         if (_cycleState is not null)
             SyncCycleUiToSidebar(station, forceScroll: true);
         else if (station is { IsBusy: true } && !string.IsNullOrEmpty(station.CurrentItemId) &&
-                 _nodeById.TryGetValue(station.CurrentItemId, out var curNode) && curNode.Parent is not null)
+                 FindSidebarLeafNode(station.CurrentItemId) is { Parent: not null } curNode)
         {
             curNode.Parent.IsExpanded = true;
             curNode.Parent.IsCurrent = true;
@@ -357,13 +368,16 @@ public partial class MainViewModel
         if (station is not null)
             foreach (var row in station.Results) Results.Add(row);
         SelectedResult = Results.LastOrDefault();
-        _lastRun = station?.LastRun;
-        ExportReportCommand.NotifyCanExecuteChanged();
-        CurrentItemText = station is { } activeStation &&
-                          (activeStation is { IsBusy: true, CurrentStep.Length: > 0 } ||
-                           !string.IsNullOrEmpty(activeStation.LastRun?.PersistenceError))
-            ? $"{activeStation.DisplayName}：{activeStation.CurrentStep}"
-            : "";
+        if (station?.LastRun is { } stRun) _lastRun = stRun;
+        if (!IsRunning || string.IsNullOrEmpty(ActiveRunningModule))
+        {
+            var idleText = station is { } activeStation &&
+                           !string.IsNullOrEmpty(activeStation.LastRun?.PersistenceError)
+                ? $"{activeStation.DisplayName}：{activeStation.CurrentStep}"
+                : "";
+            CurrentItemText = idleText;
+            CurrentItemToolTip = idleText;
+        }
 
         Monitor.SelectChannel(station?.Index ?? 0, StationHub(station) ?? Hub, station?.DisplayName ?? "Module 1");
         OnPropertyChanged(nameof(CurrentModuleDisplay));
@@ -396,8 +410,8 @@ public partial class MainViewModel
             CaptureSelection();
             var project = CreateRunProjectSnapshot();
             if (stationTarget is not null)
-                return [await Task.Run(() => manager.RunStationItemsAsync(profile, project, stationTarget.Index, sequence, ct), ct)];
-            return await Task.Run(() => manager.RunDvAsync(profile, project, sequence, ct, cycle), ct);
+                return [await Task.Run(() => manager.RunStationItemsAsync(profile, project, stationTarget.Index, sequence, ct), CancellationToken.None)];
+            return await Task.Run(() => manager.RunDvAsync(profile, project, sequence, ct, cycle), CancellationToken.None);
         }
         finally
         {
@@ -422,9 +436,9 @@ public partial class MainViewModel
         if (!ReferenceEquals(manager, _stationManager)) return;
         var station = Stations[index];
         station.OnItemStarted(item);
+        UpdateActiveRunningStep(station.DisplayName, item);
         if (!ReferenceEquals(station, SelectedStation)) return;
         OnItemStarted(item);
-        CurrentItemText = $"{station.DisplayName}：{station.CurrentStep}";
     }
 
     private void OnStationItemFinished(StationManager manager, int index, TestItemDefinition item, TestResult result)
@@ -446,11 +460,11 @@ public partial class MainViewModel
         }
         if (ReferenceEquals(station, SelectedStation))
         {
-            if (_nodeById.TryGetValue(item.Id, out var node))
+            if (FindSidebarLeafNode(item.Id) is { } node)
             {
                 node.Status = result.Status;
                 node.IsCurrent = false;
-                node.Parent?.Parent?.RefreshGroupStatus();
+                RefreshLeafGroups(node);
             }
             if (Results.Count >= StationViewModel.MaxResultRows) Results.RemoveAt(0);
             Results.Add(row);
@@ -492,9 +506,10 @@ public partial class MainViewModel
                          (unsaved > 0 ? $" · {M57.App.Localization.Loc.F("Status.UnsavedRuns", unsaved)}" : "") +
                          (other > 0 ? $" · {Loc.F("Status.WarnSkipCount", other)}" : "") + $" · {Loc.F("Status.RunningCount", busy)}";
         if (!IsDv) return;
-        PassCount = run.Sum(s => s.PassCount);
-        FailCount = run.Sum(s => s.FailCount);
-        WarnCount = run.Sum(s => s.WarnCount);
+        // 顶部 / 底部 PASS·FAIL·WARN 显示各工位每轮的最终结果次数之和，不是测试项条数
+        PassCount = run.Sum(s => s.FinalPassCount);
+        FailCount = run.Sum(s => s.FinalFailCount);
+        WarnCount = run.Sum(s => s.FinalWarnCount);
     }
 
     private void SetInjection(FaultInjection? injection, bool on)

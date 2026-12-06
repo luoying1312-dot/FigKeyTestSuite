@@ -344,7 +344,7 @@ public partial class MainViewModel
         }
         // 加载了循环脚本：按循环表分阶段供电并执行，日志按 FigKey TestLog 的格式存放
         if (HasCycle) return RunCycleAsync();
-        if (!int.TryParse(LoopCountText, out var count) || count < 0)
+        if (!int.TryParse(LoopCountText?.Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out var count) || count < 0)
         {
             RunInfoText = Loc.T("Script.Start.RoundsInvalid");
             Info("WARN", "Enter a nonnegative whole number of rounds. Use 0 for unlimited rounds.");
@@ -364,7 +364,44 @@ public partial class MainViewModel
             Info("WARN", "Set a duration limit or a round limit.");
             return Task.CompletedTask;
         }
-        return RunRoundsAsync(IsDv ? RunMode.DvPvAuto : RunMode.EeBatch, CheckedItems(), count, duration);
+        var startRound = 1;
+        if (count > 0)
+        {
+            var startText = CycleStartText?.Trim();
+            if (!string.IsNullOrEmpty(startText))
+            {
+                if (!int.TryParse(startText, NumberStyles.Integer, CultureInfo.InvariantCulture, out startRound) || startRound < 1 || startRound > count)
+                {
+                    RunInfoText = Loc.F("Cycle.Err.StartRange", count);
+                    Info("WARN", $"Enter a start cycle between 1 and {count}.");
+                    return Task.CompletedTask;
+                }
+            }
+            if (Project.CycleRoundsOverride != count)
+            {
+                Project.CycleRoundsOverride = count;
+                MarkProjectDirty();
+            }
+            if (Project.Uts.StartCycle != startRound)
+            {
+                Project.Uts.StartCycle = startRound;
+                MarkProjectDirty();
+            }
+        }
+        var selectedItems = RoundSequenceItems();
+        var prependedCount = selectedItems.Count - CheckedItems().Count;
+        if (prependedCount > 0)
+            Info("INFO", $"Running {prependedCount} step(s) from the '{_cyclePrepareGroupNode?.Title}' sheet before the main sequence.");
+        if (_script.IsOriginalWorkbook)
+        {
+            var unavailableCount = selectedItems.Count(ExcelScriptLoader.IsUnavailable);
+            if (unavailableCount > 0)
+            {
+                selectedItems = selectedItems.Where(item => !ExcelScriptLoader.IsUnavailable(item)).ToList();
+                Info("WARN", $"Skipped {unavailableCount} step(s) missing bench data in non-cycle run.");
+            }
+        }
+        return RunRoundsAsync(IsDv ? RunMode.DvPvAuto : RunMode.EeBatch, selectedItems, count, duration, startRound: startRound);
     }
 
     // ============================ 脚本编辑器 / 单步调试 ============================
@@ -738,10 +775,33 @@ public partial class MainViewModel
     private List<TestItemDefinition> CheckedItems() =>
         AllLeaves().Where(l => l.IsChecked == true).Select(l => l.Definition!).ToList();
 
+    /// <summary>
+    /// 按轮次（非循环）运行时的执行序列：准备表（默认 Initial）中已勾选的步骤在前，TestGroup 启用的步骤在后。
+    /// 准备表不在 TestGroup 中启用，以前只在加载了循环脚本时作为准备阶段执行；
+    /// 清除循环脚本后右侧栏仍显示它，却不执行，容易让人以为初始化被跳过。
+    /// </summary>
+    private List<TestItemDefinition> RoundSequenceItems()
+    {
+        var items = CheckedItems();
+        if (HasCycle || _cyclePrepareGroupNode is not { } prepare) return items;
+        var prepareItems = prepare.Children
+            .Where(leaf => leaf.IsChecked == true && leaf.Definition is not null)
+            .Select(leaf => leaf.Definition!)
+            .ToList();
+        return prepareItems.Count == 0 ? items : prepareItems.Concat(items).ToList();
+    }
+
+    /// <summary>刷新测试项所在分组的状态。准备表 / 休眠表的辅助节点直接挂在辅助分组下。</summary>
+    private static void RefreshLeafGroups(TestNodeViewModel node)
+    {
+        if (node.IsCycleAux) node.Parent?.RefreshGroupStatus();
+        else node.Parent?.Parent?.RefreshGroupStatus();
+    }
+
     /// <summary>六工位矩阵预览跟随当前常规序列或循环计划。</summary>
     private void RefreshStationSteps()
     {
-        var steps = IsDv ? CheckedItems() : new List<TestItemDefinition>();
+        var steps = IsDv ? RoundSequenceItems() : new List<TestItemDefinition>();
         if (IsDv && HasCycle && _script is { } script)
         {
             try { steps = CycleOverviewSteps(BuildCycleSequences(script)); }

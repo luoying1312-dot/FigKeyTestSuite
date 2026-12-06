@@ -537,10 +537,8 @@
                                         <MenuItem Header="{loc:Tr Main.Menu.ScreenDisplay}" Click="OpenScreenDisplay_Click" />
                                         <MenuItem Header="{loc:Tr Main.Menu.NiMax}" Click="OpenNiMax_Click" />
                                         <Separator />
-                                        <MenuItem Header="{loc:Tr Main.Menu.TestResults}" Click="SelectTabMenu_Click" Tag="8" />
                                         <MenuItem Header="{loc:Tr Main.Menu.ExecutionLog}" Click="SelectTabMenu_Click" Tag="9" />
                                         <MenuItem Header="{loc:Tr Main.Menu.History}" Click="SelectTabMenu_Click" Tag="10" />
-                                        <MenuItem Header="{loc:Tr Main.Menu.CyclePlan}" Click="SelectTabMenu_Click" Tag="11" />
                                     </ContextMenu>
                                 </Button.ContextMenu>
                                 <StackPanel Orientation="Horizontal">
@@ -560,6 +558,7 @@
                                         </MenuItem>
                                         <Separator />
                                         <MenuItem Header="{loc:Tr Main.Menu.PauseResume}" Command="{Binding PauseResumeCommand}" IsEnabled="{Binding CanPause}" />
+                                        <MenuItem Header="{loc:Tr Main.Menu.ResetRunningLed}" Command="{Binding ResetRunningLedCommand}" IsEnabled="{Binding IsRunning}" />
                                         <Separator />
                                         <MenuItem Header="{loc:Tr Main.Menu.ReloadScript}" Command="{Binding ReloadScriptCommand}" IsEnabled="{Binding IsRunning, Converter={StaticResource InverseBool}}" />
                                         <MenuItem Header="{loc:Tr Main.Menu.EditScript}" Click="EditScript_Click" />
@@ -571,7 +570,6 @@
                                         <MenuItem Header="{loc:Tr Main.Menu.SaveProject}" Command="{Binding SaveProjectCommand}" />
                                         <MenuItem Header="{loc:Tr Main.Menu.SaveAs}" Command="{Binding SaveProjectAsCommand}" />
                                         <Separator />
-                                        <MenuItem Header="{loc:Tr Main.Menu.ExportReport}" Command="{Binding ExportReportCommand}" />
                                         <MenuItem Header="{loc:Tr Main.Menu.OpenReportsFolder}" Command="{Binding OpenReportDirCommand}" />
                                     </ContextMenu>
                                 </Button.ContextMenu>
@@ -882,11 +880,7 @@
                                                              </StackPanel>
                                                              <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
                                                                  <TextBlock Text="{Binding OverallLabel}" FontSize="12.5" FontWeight="Bold" VerticalAlignment="Center"
-                                                                            Margin="4,0,0,0" Foreground="{Binding Overall, Converter={StaticResource LevelBrush}}" />
-                                                                 <Button Content="{loc:Tr Common.Debug}" Click="DebugStationButton_Click" Tag="{Binding Index}"
-                                                                         Style="{StaticResource ToolButton}" Height="18" Padding="5,0" Margin="5,0,0,0" FontSize="10"
-                                                                         ToolTip="{loc:Tr Main.Overview.DebugStationTip}" />
-                                                             </StackPanel>
+                                                                            Margin="4,0,0,0" Foreground="{Binding Overall, Converter={StaticResource LevelBrush}}" />                                                             </StackPanel>
                                                         </Grid>
                                                         <StackPanel Margin="0,3,0,0">
                                                             <StackPanel.Style>
@@ -918,11 +912,11 @@
                                                                            Margin="0,0,4,0" VerticalAlignment="Center" ToolTip="{Binding CurrentStep}" />
                                                                 <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
                                                                     <TextBlock Text="P" Foreground="{StaticResource PassBrush}" FontSize="10.5" />
-                                                                    <TextBlock Text="{Binding PassCount}" Foreground="{StaticResource PassBrush}" FontWeight="Bold" FontSize="10.5" Margin="1,0,5,0" />
+                                                                    <TextBlock Text="{Binding FinalPassCount}" Foreground="{StaticResource PassBrush}" FontWeight="Bold" FontSize="10.5" Margin="1,0,5,0" />
                                                                     <TextBlock Text="F" Foreground="{StaticResource FailBrush}" FontSize="10.5" />
-                                                                    <TextBlock Text="{Binding FailCount}" Foreground="{StaticResource FailBrush}" FontWeight="Bold" FontSize="10.5" Margin="1,0,5,0" />
+                                                                    <TextBlock Text="{Binding FinalFailCount}" Foreground="{StaticResource FailBrush}" FontWeight="Bold" FontSize="10.5" Margin="1,0,5,0" />
                                                                     <TextBlock Text="W" Foreground="{StaticResource WarnBrush}" FontSize="10.5" />
-                                                                    <TextBlock Text="{Binding WarnCount}" Foreground="{StaticResource WarnBrush}" FontWeight="Bold" FontSize="10.5" Margin="1,0,0,0" />
+                                                                    <TextBlock Text="{Binding FinalWarnCount}" Foreground="{StaticResource WarnBrush}" FontWeight="Bold" FontSize="10.5" Margin="1,0,0,0" />
                                                                 </StackPanel>
                                                             </Grid>
                                                         </StackPanel>
@@ -1237,8 +1231,8 @@
                                 </Grid>
                             </TabItem>
 
-                            <!-- Tab 8: 测试结果（步骤明细 + 测量值 + 原始 UDS 报文） -->
-                            <TabItem Header="{loc:Tr Main.Tab.TestResults}" Style="{StaticResource SecondaryTabItem}">
+                            <!-- Tab 8: 测试结果（已从界面移除：保留隐藏页签以维持后续页签下标，不再有入口） -->
+                            <TabItem Header="{loc:Tr Main.Tab.TestResults}" Style="{StaticResource SecondaryTabItem}" Visibility="Collapsed">
                                 <Grid>
                                     <Grid.RowDefinitions>
                                         <RowDefinition Height="*" MinHeight="120" />
@@ -1387,7 +1381,9 @@
                                     <Border DockPanel.Dock="Top" Padding="10,6" BorderBrush="{StaticResource BorderBrush}" BorderThickness="0,0,0,1">
                                         <StackPanel Orientation="Horizontal">
                                             <Button Content="{loc:Tr Common.Refresh}" Command="{Binding RefreshHistoryCommand}" Style="{StaticResource ToolButton}" Height="24" Padding="10,0" />
-                                            <Button Content="{loc:Tr Main.History.ViewSelected}" Command="{Binding LoadHistoryCommand}" Style="{StaticResource ToolButton}" Height="24" Padding="10,0" />                                        </StackPanel>
+                                            <Button Content="{loc:Tr Main.History.ViewSelected}" Command="{Binding LoadHistoryCommand}" Style="{StaticResource ToolButton}" Height="24" Padding="10,0" />
+                                            <Button Content="{loc:Tr Main.History.ExportPdf}" Command="{Binding ExportHistoryPdfCommand}" Style="{StaticResource ToolButton}" Height="24" Padding="10,0" />
+                                        </StackPanel>
                                     </Border>
                                     <DataGrid x:Name="HistoryGrid" ItemsSource="{Binding History}" SelectedItem="{Binding SelectedHistory}" BorderThickness="0" MouseDoubleClick="HistoryGrid_MouseDoubleClick">
                                         <DataGrid.Columns>
@@ -1401,8 +1397,8 @@
                                             <DataGridTemplateColumn Header="{loc:Tr Main.History.Col.Verdict}" Width="64">
                                                 <DataGridTemplateColumn.CellTemplate>
                                                     <DataTemplate>
-                                                        <TextBlock Text="{Binding Overall, Mode=OneWay}" Style="{StaticResource CellText}" FontWeight="SemiBold"
-                                                                   Foreground="{Binding Overall, Converter={StaticResource LevelBrush}}" />
+                                                        <TextBlock Text="{Binding VerdictDisplay, Mode=OneWay}" Style="{StaticResource CellText}" FontWeight="SemiBold"
+                                                                   Foreground="{Binding VerdictDisplay, Converter={StaticResource LevelBrush}}" />
                                                     </DataTemplate>
                                                 </DataGridTemplateColumn.CellTemplate>
                                             </DataGridTemplateColumn>
@@ -1415,8 +1411,8 @@
                                 </DockPanel>
                             </TabItem>
 
-                            <!-- Tab 12: 循环计划 -->
-                            <TabItem Header="{loc:Tr Main.Tab.CyclePlan}" Style="{StaticResource SecondaryTabItem}">
+                            <!-- Tab 12: 循环计划（已从界面移除：保留隐藏页签，循环参数沿用工程文件中的设置，不再有入口） -->
+                            <TabItem Header="{loc:Tr Main.Tab.CyclePlan}" Style="{StaticResource SecondaryTabItem}" Visibility="Collapsed">
                                 <DockPanel Background="{StaticResource WindowBrush}">
                                     <Border DockPanel.Dock="Top" Background="White" Padding="12,8" BorderBrush="{StaticResource BorderBrush}" BorderThickness="0,0,0,1">
                                         <UniformGrid Columns="6">
@@ -1624,18 +1620,13 @@
                         </Border>
 
                         <TextBlock Text="{loc:Tr Main.Side.CurrentModule}" Style="{StaticResource TelemetryLabel}" />
-                        <Border Style="{StaticResource TelemetryBox}" Margin="0,0,0,6" Visibility="{Binding IsSingleDut, Converter={StaticResource BoolVisible}}">
-                            <TextBlock Text="{Binding CurrentModuleDisplay}" Style="{StaticResource TelemetryValue}" />
+                        <Border Style="{StaticResource TelemetryBox}" Margin="0,0,0,6">
+                            <TextBlock Text="{Binding CurrentModuleDisplay}" Style="{StaticResource TelemetryValue}" ToolTip="{Binding CurrentModuleDisplay}" />
                         </Border>
-                        <ComboBox Height="26" Margin="0,0,0,6" VerticalContentAlignment="Center"
-                                  Visibility="{Binding IsDv, Converter={StaticResource BoolVisible}}"
-                                  AutomationProperties.Name="Select Station"
-                                  ItemsSource="{Binding Stations}" DisplayMemberPath="DisplayName"
-                                  IsSynchronizedWithCurrentItem="False" SelectedItem="{Binding SelectedStation, Mode=TwoWay}" />
 
                         <TextBlock Text="{loc:Tr Main.Side.CurrentTestStep}" Style="{StaticResource TelemetryLabel}" />
                         <Border Style="{StaticResource TelemetryBox}" Margin="0,0,0,8">
-                            <TextBlock Text="{Binding CurrentItemText}" Style="{StaticResource TelemetryValue}" ToolTip="{Binding CurrentItemText}" />
+                            <TextBlock Text="{Binding CurrentItemText}" Style="{StaticResource TelemetryValue}" ToolTip="{Binding CurrentItemToolTip}" />
                         </Border>
                     </StackPanel>
 
@@ -1719,6 +1710,7 @@
                                         <Style TargetType="TreeViewItem">
                                             <Setter Property="IsExpanded" Value="{Binding IsExpanded, Mode=TwoWay}" />
                                             <Setter Property="IsSelected" Value="{Binding IsSelected, Mode=TwoWay}" />
+                                            <Setter Property="Visibility" Value="{Binding IsVisibleInSidebar, Converter={StaticResource BoolVisible}}" />
                                             <Setter Property="Padding" Value="0,1" />
                                         </Style>
                                     </TreeView.ItemContainerStyle>

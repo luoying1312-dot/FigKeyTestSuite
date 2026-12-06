@@ -600,7 +600,10 @@ public sealed class SharedBenchCoordinator
         {
             // 单工位 / 未登记并行运行：直接调压
             using (await AcquireSharedPowerLockAsync(-1, ct).ConfigureAwait(false))
+            {
                 await _psu.SetVoltageAsync(voltage, ct).ConfigureAwait(false);
+                await TurnOutputOnAfterVoltageAsync(voltage, ct).ConfigureAwait(false);
+            }
             return;
         }
 
@@ -746,6 +749,19 @@ public sealed class SharedBenchCoordinator
         }
     }
 
+    /// <summary>
+    /// 脚本 Power 步骤设好电压后打开电源输出。
+    /// 循环模式由 CycleRunner 在第一阶段打开输出；按轮次运行（未加载电源脚本）时没有别的地方开输出，
+    /// 以前只设电压不开输出，6 块板都没上电，DoCAN / CANFD 全部无响应、电流 0 A。
+    /// 输出已经打开时再发一次 OUTP ON 不改变状态。调用方需持有共享电源锁。
+    /// </summary>
+    private async Task TurnOutputOnAfterVoltageAsync(double voltage, CancellationToken ct)
+    {
+        await _psu!.SetOutputAsync(true, ct).ConfigureAwait(false);
+        Interlocked.Increment(ref _powerCycleCount);
+        Log?.Invoke($"Shared power supply: output ON at {voltage:0.###} V");
+    }
+
     /// <summary>调用方需持有 _sync。</summary>
     private void TryStartPendingVoltageRounds()
     {
@@ -763,6 +779,7 @@ public sealed class SharedBenchCoordinator
                     {
                         Log?.Invoke($"Shared power supply: all running stations arrived, setting {round.Voltage:0.###} V");
                         await _psu!.SetVoltageAsync(round.Voltage, CancellationToken.None).ConfigureAwait(false);
+                        await TurnOutputOnAfterVoltageAsync(round.Voltage, CancellationToken.None).ConfigureAwait(false);
                     }
                     round.Tcs.TrySetResult();
                 }

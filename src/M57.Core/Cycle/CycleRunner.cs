@@ -4,6 +4,7 @@ using System.Runtime.ExceptionServices;
 using System.Text.RegularExpressions;
 using M57.Core.Bench;
 using M57.Core.Comm.Instruments;
+using M57.Core.Data;
 using M57.Core.Engine;
 using M57.Core.Models;
 using M57.Core.Scripts;
@@ -177,6 +178,8 @@ public sealed class CycleSummary
     public int FailRows { get; set; }
     public int BusLogWriteFailures { get; set; }
     public IReadOnlyList<CycleStationTotals> Stations { get; set; } = [];
+    /// <summary>本次循环各参与工位对应的运行记录（含正常结束、失败、出错及手动停止），用于入库历史记录与导出报告。</summary>
+    public IReadOnlyList<RunRecord> StationRuns { get; set; } = [];
     /// <summary>缺资料、没有执行的步骤数（按步骤定义计，不按遍数）。</summary>
     public int NotExecutedSteps { get; set; }
     public IReadOnlyList<CycleUnavailableStep> UnavailableSteps { get; set; } = [];
@@ -207,11 +210,14 @@ public sealed record CycleUnavailableStep(string Id, string Stage, string Sheet,
 /// </summary>
 public sealed class CycleRunner
 {
+    public const int MaxRetainedResultsPerStation = 5000;
+
     private readonly ProductProfile _profile;
     private readonly TestProject _project;
     private readonly ExecutorRegistry _registry;
     private readonly IPowerSupply? _psu;
     private readonly IRelayBoard? _relays;
+    private readonly ResultStore? _store;
     /// <summary>本次运行中已执行到脚本 TestStop 的工位：这些工位不再跑后续的遍、阶段和轮次。</summary>
     private readonly System.Collections.Concurrent.ConcurrentDictionary<int, byte> _testStopped = new();
 
@@ -219,13 +225,14 @@ public sealed class CycleRunner
     internal static bool IsTestStop(TestItemDefinition item) =>
         item.Params.GetString("lv_type").Trim().Equals("TestStop", StringComparison.OrdinalIgnoreCase);
 
-    public CycleRunner(ProductProfile profile, TestProject project, IPowerSupply? powerSupply, IRelayBoard? relays, ExecutorRegistry? registry = null)
+    public CycleRunner(ProductProfile profile, TestProject project, IPowerSupply? powerSupply, IRelayBoard? relays, ExecutorRegistry? registry = null, ResultStore? store = null)
     {
         _profile = profile;
         _project = project;
         _psu = powerSupply;
         _relays = relays;
         _registry = registry ?? ExecutorRegistry.CreateDefault();
+        _store = store;
     }
 
     /// <summary>(日志, 工位序号)。工位序号为 -1 表示调度器或共享电源的日志。</summary>
@@ -301,6 +308,7 @@ public sealed class CycleRunner
         var clock = Stopwatch.StartNew();
         var prepared = new HashSet<int>();
         var stationCounts = stations.ToDictionary(station => station.Index, _ => new int[4]); // pass, fail, warn, skip
+        var stationResults = stations.ToDictionary(station => station.Index, _ => new List<TestResult>());
         var incompletePhases = 0;
         var declaredLines = plan.DeclaredLines.Count > 0 ? plan.DeclaredLines : BenchConfig.SupplyLines;
         PowerCyclePhase? lastPhase = null;
@@ -389,7 +397,7 @@ public sealed class CycleRunner
                             phaseToken.ThrowIfCancellationRequested();
                             var runPrepare = prepareNow && (options.PrepareEachWorkPhase || !Contains(prepared, station.Index));
                             var (passes, firstPassComplete) = await RunPhaseAsync(station, roundNumber, options.Rounds, phase, lists, runPrepare, clock, deadline, scale, options, log, stationCounts[station.Index],
-                                figKeyContexts.GetValueOrDefault(station.Index), phaseToken).ConfigureAwait(false);
+                                stationResults[station.Index], figKeyContexts.GetValueOrDefault(station.Index), phaseToken).ConfigureAwait(false);
                             lock (record.Passes) record.Passes[station.Index] = passes;
                             if (!firstPassComplete) Interlocked.Increment(ref incompletePhases);
                             if (runPrepare) lock (prepared) prepared.Add(station.Index);
@@ -466,6 +474,7 @@ public sealed class CycleRunner
                             {
                                 ctx.Run.Results.Add(result);
                                 CountStep(stationCounts[station.Index], result.Status);
+                                RecordStationResult(stationResults[station.Index], result);
                                 try
                                 {
                                     var env = options.Environment?.Invoke() ?? EnvironmentReading.Missing;
@@ -576,6 +585,68 @@ public sealed class CycleRunner
                 summary.Error = string.IsNullOrEmpty(summary.Error) ? err : $"{summary.Error} | {err}";
                 Write("ERROR", err);
             }
+            var batchId = Guid.NewGuid();
+            var roundForRecord = summary.RoundsCompleted > 0
+                ? options.StartRound + summary.RoundsCompleted - 1
+                : options.StartRound;
+            var cycleInfo = new TestCycle(batchId, roundForRecord, options.Rounds)
+            {
+                DurationLimit = options.DurationLimit,
+            };
+            var stationRuns = new List<RunRecord>(stations.Count);
+            foreach (var station in stations)
+            {
+                var stationName = _project.Stations.FirstOrDefault(s => s.Index == station.Index)?.Name;
+                if (string.IsNullOrWhiteSpace(stationName)) stationName = station.Module;
+                var slotDut = options.SlotDuts is not null && station.Index >= 0 && station.Index < options.SlotDuts.Count
+                    ? options.SlotDuts[station.Index] ?? ""
+                    : "";
+                var mis = !string.IsNullOrWhiteSpace(station.Dut) ? station.Dut : slotDut;
+                List<TestResult> resultsCopy;
+                var bucket = stationResults[station.Index];
+                lock (bucket)
+                {
+                    resultsCopy = new List<TestResult>(bucket);
+                }
+                if (summary.Error.Length > 0 && !resultsCopy.Any(r => r.Status is TestStatus.Fail or TestStatus.Error))
+                {
+                    resultsCopy.Add(new TestResult
+                    {
+                        ItemId = "cycle.error",
+                        Name = "Cycle Run Error",
+                        Category = TestCategory.DV,
+                        Group = "Cycle",
+                        Status = TestStatus.Error,
+                        Message = summary.Error,
+                        StartTime = summary.Stopped,
+                    });
+                }
+                var runRecord = new RunRecord
+                {
+                    ProductId = _profile.Id,
+                    ProductName = _profile.DisplayName,
+                    Mode = RunMode.DvPvAuto,
+                    Cycle = cycleInfo,
+                    TestKind = nameof(TestKind.DV),
+                    Station = stationName,
+                    Operator = _project.Operator,
+                    Mis = mis,
+                    SoftwareVersion = options.SystemVersion ?? "",
+                    SdkVersion = _project.SdkVersion,
+                    Mcm6cVersion = _project.Mcm6cVersion,
+                    Simulated = station.Hub.Simulated,
+                    StartTime = started,
+                    EndTime = summary.Stopped,
+                    Aborted = summary.Aborted,
+                    Results = resultsCopy,
+                };
+                if (_store is not null)
+                {
+                    RunFinalizer.TryPersist(_store, runRecord, msg => Write("ERROR", msg, station.Index));
+                }
+                stationRuns.Add(runRecord);
+            }
+            summary.StationRuns = stationRuns;
             Write(summary.Overall is "PASS" ? "PASS" : summary.Overall is "PARTIAL" or "N/A" or "WARN" ? "WARN" : "FAIL",
                 $"===== Cycle test finished: {summary.Overall}. Rounds {summary.RoundsCompleted}/{summary.RoundsPlanned}, " +
                 $"step results PASS {summary.PassSteps} / FAIL {summary.FailSteps} / WARN {summary.WarnSteps} / SKIP {summary.SkipSteps}, " +
@@ -694,10 +765,23 @@ public sealed class CycleRunner
         }
     }
 
+    private static void RecordStationResult(List<TestResult> results, TestResult result)
+    {
+        lock (results)
+        {
+            if (results.Count >= MaxRetainedResultsPerStation)
+            {
+                var dropIdx = results.FindIndex(r => r.Status == TestStatus.Pass);
+                results.RemoveAt(dropIdx >= 0 ? dropIdx : 0);
+            }
+            results.Add(result);
+        }
+    }
+
     /// <summary>一个工位在一个阶段里的执行；返回完整执行的遍数以及首遍必需步骤是否完整跑完。</summary>
     private async Task<(int Passes, bool FirstPassComplete)> RunPhaseAsync(CycleStation station, int round, int totalRounds, PowerCyclePhase phase,
         Dictionary<CycleStage, List<TestItemDefinition>> lists, bool runPrepare, Stopwatch clock, TimeSpan deadline, double scale,
-        CycleOptions options, FigKeyLog log, int[] counts, TestContext? figKey, CancellationToken ct)
+        CycleOptions options, FigKeyLog log, int[] counts, List<TestResult> stationResultList, TestContext? figKey, CancellationToken ct)
     {
         async Task WaitUntilAsync(TimeSpan until)
         {
@@ -783,7 +867,11 @@ public sealed class CycleRunner
                         // 循环只保留失败信号，逐项明细已写到运行日志。
                         if (figKey.Run.Results.Count == 0) figKey.Run.Results.Add(result);
                     }
-                    if (result.Status == TestStatus.Aborted) ct.ThrowIfCancellationRequested();
+                    if (result.Status == TestStatus.Aborted)
+                    {
+                        RecordStationResult(stationResultList, result);
+                        ct.ThrowIfCancellationRequested();
+                    }
                     var env = options.Environment?.Invoke() ?? EnvironmentReading.Missing;
                     // CCU_V1.7 的 Function 列是脚本 A 列（LvdsResult / LVDS_Test / RTC ...），其他格式沿用阶段名
                     var function = log.Format == TestDataFormat.CcuV17
@@ -792,6 +880,7 @@ public sealed class CycleRunner
                     var stepTime = DateTime.Now;
                     log.WriteStepResult(stepTime, env, station, round, function, item, result);
                     CountStep(counts, result.Status);
+                    RecordStationResult(stationResultList, result);
                     Log?.Invoke(new LogEntry(DateTime.Now, item.Id, TestEngine.StatusLevel(result.Status),
                         $"[{phase.Step} {CycleSequences.FunctionName(stage)}] {item.Name}: {TestEngine.StatusText(result.Status)}  {result.Message}"), station.Index);
                     ItemFinished?.Invoke(station.Index, item, result, stage);
