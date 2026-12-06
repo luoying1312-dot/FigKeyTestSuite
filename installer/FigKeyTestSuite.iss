@@ -1,6 +1,6 @@
 ; FigKey Test Suite 安装包（Inno Setup 6）
 ; 用法：ISCC.exe /DSourceDir=<dotnet publish 输出目录> /DAppVersion=1.0.0 installer\FigKeyTestSuite.iss
-; 发布命令：dotnet publish src/M57.App/M57.App.csproj -c Release -r win-x64 --self-contained true -o <SourceDir>
+; 发布命令：dotnet publish src/FigKeyTestSuite.App/FigKeyTestSuite.App.csproj -c Release -r win-x64 --self-contained true -o <SourceDir>
 
 #ifndef SourceDir
   #error 需要通过 /DSourceDir=... 指定 dotnet publish 输出目录
@@ -29,7 +29,7 @@ ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 OutputDir={#OutputDir}
 OutputBaseFilename=FigKeyTestSuite_Setup_{#AppVersion}
-SetupIconFile=..\src\M57.App\Assets\FigKeyLogo.ico
+SetupIconFile=..\src\FigKeyTestSuite.App\Assets\FigKeyLogo.ico
 UninstallDisplayIcon={app}\{#AppExe}
 Compression=lzma2/ultra64
 SolidCompression=yes
