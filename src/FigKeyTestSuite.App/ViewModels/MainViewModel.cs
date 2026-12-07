@@ -833,6 +833,7 @@ public partial class MainViewModel : ObservableObject
         ExportHistoryPdfCommand.NotifyCanExecuteChanged();
         ResetRunningLedCommand.NotifyCanExecuteChanged();
         Monitor.SetPollingContext(SelectedTab == MonitorTabIndex, value);
+        SystemSleepGuard.Set(value);
     }
 
     private bool CanResetRunningLed() => IsRunning;

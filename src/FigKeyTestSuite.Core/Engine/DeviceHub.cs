@@ -722,14 +722,23 @@ public sealed class DeviceHub : IAsyncDisposable
             // CAN 卡二选一：丰柯 FKVCI，或原有的 PEAK PCAN
             ICanAdapter adapter = tooling.UseFkVci ? new FkVciCanAdapter() : new PcanAdapter();
             var channel = target.CanChannel;
-            adapter.Open(new CanBusConfig { Channel = channel, Bitrate = diag.CanBitrate, DataBitrate = diag.CanDataBitrate });
-            transport = new IsoTpTransport(adapter, (uint)diag.CanRequestId, (uint)diag.CanResponseId, ownsAdapter: true)
+            try
             {
-                FunctionalId = (uint)diag.CanFunctionalId,
-                TxDataLength = diag.CanTxDataLength,
-                Padding = (byte)diag.CanPadding,
-                StMinMs = (byte)diag.StMinMs,
-            };
+                adapter.Open(new CanBusConfig { Channel = channel, Bitrate = diag.CanBitrate, DataBitrate = diag.CanDataBitrate });
+                transport = new IsoTpTransport(adapter, (uint)diag.CanRequestId, (uint)diag.CanResponseId, ownsAdapter: true)
+                {
+                    FunctionalId = (uint)diag.CanFunctionalId,
+                    TxDataLength = diag.CanTxDataLength,
+                    Padding = (byte)diag.CanPadding,
+                    StMinMs = (byte)diag.StMinMs,
+                };
+            }
+            catch
+            {
+                // 连接失败时释放已打开的 CAN 卡，避免 ECU 启动重试时反复泄漏驱动句柄
+                try { adapter.Dispose(); } catch { }
+                throw;
+            }
             EcuEndpoint = $"DoCAN {adapter.Name} {channel} 0x{diag.CanRequestId:X3}/0x{diag.CanResponseId:X3}";
         }
         else if (!Simulated && tooling.UseFkDoIp)
@@ -745,7 +754,7 @@ public sealed class DeviceHub : IAsyncDisposable
                 ResponseTimeoutMs = diag.P2ClientMs,
                 PendingTimeoutMs = diag.P2StarClientMs,
             };
-            await fk.ConnectAsync(host, port, ct).ConfigureAwait(false);
+            await ConnectOrDisposeAsync(fk, fk.ConnectAsync(host, port, ct)).ConfigureAwait(false);
             transport = fk;
             // 丰柯库内部处理 NRC 0x78，上层只会看到最终响应，等待时限要覆盖整个挂起过程
             p2 = Math.Max(diag.P2ClientMs, diag.P2StarClientMs) + 1000;
@@ -762,7 +771,7 @@ public sealed class DeviceHub : IAsyncDisposable
                 FunctionalAddress = (ushort)diag.FunctionalAddress,
                 ActivationType = (byte)diag.ActivationType,
             };
-            await doip.ConnectAsync(host, port, ct).ConfigureAwait(false);
+            await ConnectOrDisposeAsync(doip, doip.ConnectAsync(host, port, ct)).ConfigureAwait(false);
             transport = doip;
             EcuEndpoint = $"DoIP {host}:{port} LA=0x{diag.EcuAddress:X4}";
         }
@@ -786,6 +795,17 @@ public sealed class DeviceHub : IAsyncDisposable
         Uds = uds;
         ConnectedEcuTarget = target;
         StateChanged?.Invoke();
+    }
+
+    /// <summary>连接失败（含取消）时释放传输层，避免 ECU 启动重试期间反复泄漏 socket。</summary>
+    private static async Task ConnectOrDisposeAsync(IUdsTransport transport, Task connect)
+    {
+        try { await connect.ConfigureAwait(false); }
+        catch
+        {
+            try { await transport.DisposeAsync().ConfigureAwait(false); } catch { }
+            throw;
+        }
     }
 
     public async Task DisconnectEcuAsync()
