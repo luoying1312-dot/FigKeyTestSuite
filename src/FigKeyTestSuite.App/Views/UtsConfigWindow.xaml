@@ -450,6 +450,10 @@
                             ToolTip="{loc:Tr Cfg.LoadTip}" />
                     <Button Content="{loc:Tr Common.SaveEllipsis}" Click="OnSaveBenchConfig" Style="{StaticResource CfgHeaderButton}"
                             ToolTip="{loc:Tr Cfg.SaveTip}" />
+                    <Button Content="{loc:Tr Cfg.ImportBenchPack}" Click="OnImportBenchPackage" Style="{StaticResource CfgHeaderButton}"
+                            ToolTip="{loc:Tr Cfg.ImportBenchPackTip}" />
+                    <Button Content="{loc:Tr Cfg.ExportBenchPack}" Click="OnExportBenchPackage" Style="{StaticResource CfgHeaderButton}"
+                            ToolTip="{loc:Tr Cfg.ExportBenchPackTip}" />
                     <Button Content="{loc:Tr Cfg.NiMax}" Click="OnOpenNiMaxWindow" Style="{StaticResource CfgAccentButton}"
                             ToolTip="{loc:Tr Cfg.NiMaxTip}" />
                 </StackPanel>

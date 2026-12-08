@@ -8,6 +8,7 @@ using System.Windows.Media;
 using System.Windows.Threading;
 using FigKeyTestSuite.App.Localization;
 using FigKeyTestSuite.App.ViewModels;
+using FigKeyTestSuite.Core.Bench;
 using FigKeyTestSuite.Core.Comm.Instruments;
 using FigKeyTestSuite.Core.Models;
 using FigKeyTestSuite.Core.Reports;
@@ -760,6 +761,62 @@ public partial class UtsConfigWindow : Window
         {
             ConfigStatusText.Text = Loc.F("Cfg.Status.SaveBenchFailed", ex.Message);
             MessageBox.Show(this, Loc.F("Cfg.Msg.SaveBenchFailed", ex.Message), Loc.T("Cfg.Msg.SaveConfigTitle"), MessageBoxButton.OK, MessageBoxImage.Error);
+        }
+    }
+
+    private void OnExportBenchPackage(object sender, RoutedEventArgs e)
+    {
+        var dlg = new SaveFileDialog
+        {
+            Title = Loc.T("Cfg.Dlg.ExportBenchPackTitle"),
+            Filter = Loc.T("Cfg.Dlg.BenchPackFilter"),
+            FileName = $"BenchPack_{Environment.MachineName}_{DateTime.Now:yyyyMMdd_HHmm}.zip",
+        };
+        if (dlg.ShowDialog(this) != true) return;
+        try
+        {
+            var count = BenchConfigPackage.Export(_vm.ProfilesDir, dlg.FileName);
+            ConfigStatusText.Text = Loc.F("Cfg.Status.BenchPackExported", Path.GetFileName(dlg.FileName), count);
+        }
+        catch (Exception ex)
+        {
+            MessageBox.Show(this, Loc.F("Cfg.Msg.BenchPackExportFailed", ex.Message), Loc.T("Cfg.Dlg.ExportBenchPackTitle"), MessageBoxButton.OK, MessageBoxImage.Warning);
+        }
+    }
+
+    private void OnImportBenchPackage(object sender, RoutedEventArgs e)
+    {
+        if (_vm.IsRunning)
+        {
+            MessageBox.Show(this, Loc.T("Cfg.Msg.BenchPackBusy"), Loc.T("Cfg.Dlg.ImportBenchPackTitle"), MessageBoxButton.OK, MessageBoxImage.Information);
+            return;
+        }
+        var dlg = new OpenFileDialog
+        {
+            Title = Loc.T("Cfg.Dlg.ImportBenchPackTitle"),
+            Filter = Loc.T("Cfg.Dlg.BenchPackImportFilter"),
+        };
+        if (dlg.ShowDialog(this) != true) return;
+        if (MessageBox.Show(this, Loc.F("Cfg.Msg.BenchPackConfirm", Path.GetFileName(dlg.FileName), _vm.ProfilesDir),
+                Loc.T("Cfg.Dlg.ImportBenchPackTitle"), MessageBoxButton.OKCancel, MessageBoxImage.Question, MessageBoxResult.Cancel) != MessageBoxResult.OK)
+            return;
+        try
+        {
+            var result = BenchConfigPackage.Import(dlg.FileName, _vm.ProfilesDir);
+            var loadError = _vm.ReloadBenchConfig();
+            _vm.CurrentBench.ApplyUtsStationBindings(_vm.Project.Uts, _vm.Project.Stations);
+            RefreshBindings();
+            ConfigStatusText.Text = Loc.F("Cfg.Status.BenchPackImported", Path.GetFileName(dlg.FileName), result.FilesWritten);
+            var message = Loc.F("Cfg.Msg.BenchPackImported", result.FilesWritten,
+                result.BackupDirectory.Length > 0 ? result.BackupDirectory : Loc.T("Cfg.Msg.BenchPackNoBackup"));
+            if (result.ProfilesChanged) message += "\n\n" + Loc.T("Cfg.Msg.BenchPackRestart");
+            if (loadError.Length > 0) message += "\n\n" + Loc.F("Cfg.Msg.BenchPackReadError", loadError);
+            MessageBox.Show(this, message, Loc.T("Cfg.Dlg.ImportBenchPackTitle"), MessageBoxButton.OK,
+                loadError.Length > 0 ? MessageBoxImage.Warning : MessageBoxImage.Information);
+        }
+        catch (Exception ex)
+        {
+            MessageBox.Show(this, Loc.F("Cfg.Msg.BenchPackImportFailed", ex.Message), Loc.T("Cfg.Dlg.ImportBenchPackTitle"), MessageBoxButton.OK, MessageBoxImage.Warning);
         }
     }
 

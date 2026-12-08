@@ -136,6 +136,14 @@ public partial class MainViewModel
     public bool ShowCycleTab => HasCycle || IsOriginalScript || _script?.IsFigKeySequence == true;
     internal BenchConfig CurrentBench => _bench;
     public string BenchPath => Path.Combine(_profilesDir, BenchConfig.FileName);
+    public string ProfilesDir => _profilesDir;
+
+    /// <summary>导入台架包后重新读取台架配置；返回读取错误，没有错误时为空。</summary>
+    internal string ReloadBenchConfig()
+    {
+        LoadBench();
+        return _benchLoadError;
+    }
     public string TestLogDir => ReportService.GetDirectoryPath(Project.ReportDirectory);
 
     public static string SystemVersion => "FigKeyTestSuite_" + SoftwareVersionBadge;
