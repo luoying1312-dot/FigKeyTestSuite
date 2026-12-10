@@ -944,6 +944,9 @@ public partial class MainViewModel : ObservableObject
                     if (SelectedStation is not { Enabled: true }) SelectedStation = _runStations[0];
                 }
                 ApplyInjection(stationTarget);
+                // 配置检查放在创建测试数据目录之前：通道冲突等设置错误直接报错，不留下只有表头的空报告
+                if (stationTarget is null)
+                    manager.ValidateDvRunSetup(profile, Project, sequence);
             }
 
             if (looping)
@@ -960,6 +963,8 @@ public partial class MainViewModel : ObservableObject
                 logStations,
                 _script?.Path ?? Project.ScriptPath ?? "",
                 count);
+            if (_activeRunLog?.ScriptTrace is { Length: > 0 } scriptTrace)
+                Info("INFO", scriptTrace);
             while (true)
             {
                 ct.ThrowIfCancellationRequested();
@@ -1099,6 +1104,9 @@ public partial class MainViewModel : ObservableObject
                     var normalEnd = !ct.IsCancellationRequested && OverallText != "ERROR" &&
                         lastRuns?.Any(run => run.Aborted) != true;
                     var endState = normalEnd ? _bench.Power.NormalEnd : _bench.Power.AbortEnd;
+                    // 收尾策略和结果都写日志：成功关断原来是静默的，事后无法从日志确认中止后是否断电
+                    if (mode != RunMode.Selected)
+                        Info("INFO", $"{(normalEnd ? "Normal end" : "Abort / error end")} per bench power settings: {endState}");
                     if (mode != RunMode.Selected && (endState.PowerOff || endState.RelaysOff))
                     {
                         bool shutdownSucceeded;

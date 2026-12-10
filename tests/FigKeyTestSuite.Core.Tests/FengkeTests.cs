@@ -175,6 +175,38 @@ public sealed class FengkeTests
     }
 
     [Fact]
+    public void Dv_run_setup_check_rejects_channel_clash_without_touching_hardware()
+    {
+        // 现场：电流采集和 DoCAN 诊断都配在 192.168.201.130 CAN1，原来先建好测试数据目录才报错，留下 3 个空报告
+        var profile = ProfileFactory.CreateDvWorkbook();
+        profile.Diag.Transport = "DoCAN";
+        profile.Currents.Add(new CurrentSpec { Label = "Normal", Voltage = 14.0, MinmA = 10, MaxmA = 2000 });
+        var project = new TestProject { UseSimulation = false };
+        project.EnsureStations();
+        project.Tooling.FkVciChannel = project.Tooling.CollectorChannel;
+        var manager = new StationManager(project.Stations);
+        var items = new List<TestItemDefinition>
+        {
+            new() { Id = "CUR.1", Name = "Current", Executor = "instrument.current" },
+            new() { Id = "UDS.2", Name = "Global UDS", Executor = "uds.read_did" },
+        };
+
+        var clash = Assert.Throws<TestSetupException>(() => manager.ValidateDvRunSetup(profile, project, items));
+        Assert.Contains("CAN1", clash.Message);
+
+        project.Tooling.FkVciChannel = "FKVCI:0:1";
+        manager.ValidateDvRunSetup(profile, project, items);
+
+        foreach (var station in project.Stations) station.Enabled = false;
+        var none = Assert.Throws<TestSetupException>(() => manager.ValidateDvRunSetup(profile, project, items));
+        Assert.Contains("Enable at least one station", none.Message);
+
+        // 仿真不检查实机配置
+        project.UseSimulation = true;
+        manager.ValidateDvRunSetup(profile, project, items);
+    }
+
+    [Fact]
     public async Task Fengke_doip_connect_honours_cancellation_without_leaking_the_connection()
     {
         var profile = ProfileFactory.Create(ProfileFactory.ProductA);

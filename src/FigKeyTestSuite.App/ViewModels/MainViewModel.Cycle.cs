@@ -1092,6 +1092,10 @@ public partial class MainViewModel
                     if (r.Hub.PowerSupply is { } stPsu) psus.Add(stPsu);
             }
             offSucceeded = await InstrumentCommands.SwitchOffAsync(psus, Info);
+            if (psus.Count == 0)
+                Info(Project.UseSimulation ? "INFO" : "WARN", "No power supply is connected, so no output OFF command was sent.");
+            else if (offSucceeded)
+                Info("INFO", $"Power supply output OFF command completed on {psus.Count} supply(ies).");
         }
 
         var relaysReset = true;
@@ -1105,6 +1109,10 @@ public partial class MainViewModel
                 relayBoards.Add((station.DisplayName, () => dmc.OperateRelays("RESET", false, CancellationToken.None)));
             }
             relaysReset = await InstrumentCommands.ResetRelaysAsync(relayBoards, Info);
+            if (relayBoards.Count == 0)
+                Info("INFO", "No DMC relay board is configured for the run stations, so KL30 / IGON relays were not reset.");
+            else if (relaysReset)
+                Info("INFO", $"DMC relays reset (KL30 / IGON OFF) on {relayBoards.Count} station(s).");
 
             if (commandRelayLines is { Count: > 0 } && !string.IsNullOrWhiteSpace(_bench.Power.RelayAddress))
             {

@@ -294,6 +294,7 @@ public sealed class CycleRunner
         summary.LogDirectory = log.Directory;
         LogDirectoryCreated?.Invoke(log.Directory);
         log.WriteInfoHeader(options.SequencePath, options.CyclePath, options.SystemVersion, testName, stations, options.Rounds, started);
+        var scriptTrace = log.ArchiveScriptSnapshot(options.SequencePath, options.CyclePath);
         if (options.LogFormat == TestDataFormat.FigKey)
             log.WritePlan(PlanLines(plan, sequences, stations, options, phases, started));
         using var busSub = log.AttachStations(stations, (uint)_profile.Diag.CanRequestId, (uint)_profile.Diag.CanResponseId);
@@ -302,6 +303,7 @@ public sealed class CycleRunner
         Write("INFO", $"===== Cycle test started: {options.Rounds} round(s) ({options.RoundsSource}), {phases.Count} phases per round, " +
                       $"{Minutes(plan.RoundDwell)} min per round{(scale > 1 ? $", time scale {scale:0.###}x (simulation)" : "")}, {stations.Count} station(s) =====");
         Write("INFO", $"Log directory: {log.Directory}");
+        if (scriptTrace.Length > 0) Write("INFO", scriptTrace);
         Write("INFO", $"Steps per pass: prepare {lists[CycleStage.Prepare].Count}, work {lists[CycleStage.Work].Count}, sleep entry {lists[CycleStage.SleepEnter].Count}, " +
                       $"sleep repeat {lists[CycleStage.SleepRepeat].Count}. Not executed for lack of bench data: {sequences.NotExecuted.Count}");
 

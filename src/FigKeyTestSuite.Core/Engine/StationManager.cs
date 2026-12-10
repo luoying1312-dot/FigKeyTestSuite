@@ -157,6 +157,22 @@ public sealed class StationManager : IAsyncDisposable
         foreach (var s in _stations) s.Hub.SharedBench = Bench;
     }
 
+    /// <summary>
+    /// 整批 DV 运行开始前的静态配置检查：工位启用、CMW100 地址、DUT 地址、电流采集与 DoCAN 通道冲突。
+    /// 界面在创建测试数据目录之前调用，配置错误直接报错，不再留下只有表头、看似正常结束的空报告。
+    /// 只读检查，不连接硬件；<see cref="RunDvAsync"/> 准备好运行时后仍会再查一遍。
+    /// </summary>
+    public void ValidateDvRunSetup(ProductProfile profile, TestProject project, IReadOnlyList<TestItemDefinition> items)
+    {
+        if (items.Count == 0 || project.UseSimulation) return;
+        var enabled = _stations.Where(s => s.Config.Enabled).ToList();
+        if (enabled.Count == 0) throw new TestSetupException("Enable at least one station");
+        Cmw100Step.ValidateHardwareRun(enabled.Count, items, project.Uts);
+        if (UsesGlobalEcuConnection(items))
+            ValidateEcuAddresses(enabled, profile, project);
+        ValidateCollector(enabled, profile, project, items);
+    }
+
     /// <summary>所有启用的工位并行执行 DV/PV 流程，全部结束后返回各工位的记录。</summary>
     public async Task<IReadOnlyList<RunRecord>> RunDvAsync(ProductProfile profile, TestProject project,
         IReadOnlyList<TestItemDefinition> items, CancellationToken cancellationToken = default, TestCycle? cycle = null)

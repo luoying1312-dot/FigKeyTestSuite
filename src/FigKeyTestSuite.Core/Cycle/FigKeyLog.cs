@@ -1,5 +1,6 @@
 using System.Globalization;
 using System.Runtime.ExceptionServices;
+using System.Security.Cryptography;
 using System.Text;
 using FigKeyTestSuite.Core.Comm.Can;
 using FigKeyTestSuite.Core.Engine;
@@ -382,6 +383,89 @@ public sealed class FigKeyLog : IDisposable
             _info.WriteLine();
             _info.WriteLine();
         }
+    }
+
+    /// <summary>脚本快照子目录名。</summary>
+    public const string ScriptSnapshotFolderName = "Script";
+    /// <summary>脚本快照追溯文件名。</summary>
+    public const string ScriptTraceFileName = "script-trace.txt";
+    private const long MaxScriptSnapshotBytes = 64L * 1024 * 1024;
+
+    /// <summary>
+    /// 把本次运行实际使用的脚本（及循环表）复制到 <c>Script\</c> 子目录，并写 <c>script-trace.txt</c>：
+    /// 原路径、大小、修改时间、SHA-256。现场会在两次运行之间直接改同一个脚本文件的限值，
+    /// 只记路径无法区分；Info.txt 按客户模板逐行固定，不能加行，所以追溯信息放在子目录里。
+    /// 尽力而为：读不到或写失败都不影响测试，返回一行给运行日志的说明（没有可归档的路径时返回空串）。
+    /// </summary>
+    public string ArchiveScriptSnapshot(params string?[] sourcePaths)
+    {
+        var folder = Path.Combine(Directory, ScriptSnapshotFolderName);
+        var trace = new List<string> { $"Archived: {DateTime.Now.ToString("yyyy-MM-dd HH':'mm':'ss", CultureInfo.InvariantCulture)}" };
+        var notes = new List<string>();
+        var usedNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var source in sourcePaths)
+        {
+            if (string.IsNullOrWhiteSpace(source)) continue;
+            trace.Add("");
+            trace.Add($"Source: {source}");
+            try
+            {
+                var file = new FileInfo(Path.GetFullPath(source));
+                if (!file.Exists)
+                {
+                    trace.Add("Status: not found");
+                    notes.Add($"{Path.GetFileName(source)} not found");
+                    continue;
+                }
+                string sha;
+                string copyNote;
+                // 脚本可能正被 Excel 打开，按共享读打开
+                using (var stream = new FileStream(file.FullName, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+                {
+                    if (stream.Length <= MaxScriptSnapshotBytes)
+                    {
+                        // 只读一次：哈希和副本来自同一份字节
+                        var bytes = new byte[stream.Length];
+                        stream.ReadExactly(bytes);
+                        sha = Convert.ToHexString(SHA256.HashData(bytes));
+                        var name = file.Name;
+                        for (var n = 2; !usedNames.Add(name); n++)
+                            name = $"{Path.GetFileNameWithoutExtension(file.Name)}_{n}{file.Extension}";
+                        System.IO.Directory.CreateDirectory(folder);
+                        File.WriteAllBytes(Path.Combine(folder, name), bytes);
+                        copyNote = $@"{ScriptSnapshotFolderName}\{name}";
+                    }
+                    else
+                    {
+                        sha = Convert.ToHexString(SHA256.HashData(stream));
+                        copyNote = "skipped (file larger than 64 MB)";
+                    }
+                }
+                var modified = file.LastWriteTime.ToString("yyyy-MM-dd HH':'mm':'ss", CultureInfo.InvariantCulture);
+                trace.Add($"Size: {file.Length} bytes");
+                trace.Add($"Modified: {modified}");
+                trace.Add($"SHA256: {sha}");
+                trace.Add($"Copy: {copyNote}");
+                notes.Add($"{file.Name} (modified {modified}, SHA256 {sha[..12]})");
+            }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException
+                                           or System.Security.SecurityException)
+            {
+                trace.Add($"Status: could not archive ({e.Message})");
+                notes.Add($"{Path.GetFileName(source)} could not be archived: {e.Message}");
+            }
+        }
+        if (notes.Count == 0) return "";
+        try
+        {
+            System.IO.Directory.CreateDirectory(folder);
+            File.WriteAllLines(Path.Combine(folder, ScriptTraceFileName), trace, new UTF8Encoding(false));
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        {
+            notes.Add($"{ScriptTraceFileName} could not be written: {e.Message}");
+        }
+        return "Script snapshot: " + string.Join("; ", notes);
     }
 
     private static string[] ResolveSlotDuts(IReadOnlyList<CycleStation> stations, IReadOnlyList<string>? slotDuts)
@@ -1077,6 +1161,7 @@ public sealed class NonCycleLogSession : IDisposable
         try
         {
             _log.WriteInfoHeader(sequencePath, "", systemVersion, testName, stations, totalRounds, started);
+            ScriptTrace = _log.ArchiveScriptSnapshot(sequencePath);
             subscription = _log.AttachStations(stations, fallbackTxId, fallbackRxId);
             _log.StartTdmsSampling(envProvider, intervalMs: 2000);
             _subscription = subscription;
@@ -1097,6 +1182,9 @@ public sealed class NonCycleLogSession : IDisposable
     }
 
     public string Directory => _log.Directory;
+
+    /// <summary>开始时脚本快照的结果说明（写运行日志用；没有脚本路径时为空串）。</summary>
+    public string ScriptTrace { get; private set; } = "";
 
     /// <summary>关闭时归档的 LVDS 采集画面数量。</summary>
     public int LvdsImagesArchived { get; private set; }
