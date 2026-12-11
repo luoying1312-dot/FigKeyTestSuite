@@ -114,9 +114,14 @@ public sealed partial class ScriptLabViewExecutor
                         try
                         {
                             var pwr = await dmcDiag.ReadLivePowerAsync(null, ct).ConfigureAwait(false);
-                            detail += $", PSU={pwr.MeasuredVolts:0.##}V/{pwr.MeasuredAmps * 1000.0:0.#}mA";
+                            // MEAS:CURR? 读的是整台电源的输出电流。电源接了多个工位时，它是这些工位的总电流，
+                            // 数值取决于读数那一刻其他工位的状态，不能当作本工位的电流。
+                            var sharing = SupplySharingCount(ctx.Hub.Bench, dmcDiag);
+                            detail += sharing > 1
+                                ? $", PSU={pwr.MeasuredVolts:0.##}V/{pwr.MeasuredAmps * 1000.0:0.#}mA (total of {sharing} stations on this supply)"
+                                : $", PSU={pwr.MeasuredVolts:0.##}V/{pwr.MeasuredAmps * 1000.0:0.#}mA";
                             result.Measurements.Add(Measurement.Number("PSU_Voltage_Diag", pwr.MeasuredVolts, "V", null, null, judge: false, format: "0.###"));
-                            result.Measurements.Add(Measurement.Number("PSU_Current_Diag", pwr.MeasuredAmps * 1000.0, "mA", null, null, judge: false, format: "0.#"));
+                            result.Measurements.Add(Measurement.Number(PsuCurrentDiagName(sharing), pwr.MeasuredAmps * 1000.0, "mA", null, null, judge: false, format: "0.#"));
                         }
                         catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
                         catch { }
@@ -327,5 +332,18 @@ public sealed partial class ScriptLabViewExecutor
         var fallbackRms = ComputeSimValue(min, max, 1.0, violate);
         result.Measurements.Add(Measurement.Number(command.Length > 0 ? command : lvType, fallbackRms, unit.Length > 0 ? unit : "Vrms", min, max, format: "0.####"));
         result.JudgeFromMeasurements();
+    }
+
+    /// <summary>独立电源时记为 PSU_Current_Diag；多个工位共用一台电源时记为 PSU_Total_Current_Diag。</summary>
+    internal static string PsuCurrentDiagName(int stationsOnSupply) =>
+        stationsOnSupply > 1 ? "PSU_Total_Current_Diag" : "PSU_Current_Diag";
+
+    /// <summary>台架配置里接在同一台电源（按 VISA 地址判断）上的工位数，至少为 1。</summary>
+    internal static int SupplySharingCount(Bench.BenchConfig? bench, Bench.DmcManualConfig station)
+    {
+        if (bench is null || string.IsNullOrWhiteSpace(station.PowerAddress)) return 1;
+        var count = bench.Stations.Count(s => s?.DmcManual is { } other &&
+            string.Equals(other.PowerAddress?.Trim(), station.PowerAddress.Trim(), StringComparison.OrdinalIgnoreCase));
+        return Math.Max(1, count);
     }
 }

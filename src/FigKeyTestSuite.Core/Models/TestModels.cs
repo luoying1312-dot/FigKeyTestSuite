@@ -144,6 +144,15 @@ public sealed class RawExchange
     [JsonIgnore] public byte[]? RxCanData { get; set; }
 }
 
+/// <summary>重测中的一次尝试。Attempt 从 1 开始，MaxAttempts 是脚本设定的最多次数。</summary>
+public sealed record StepAttempt(
+    int Attempt,
+    int MaxAttempts,
+    DateTime StartTime,
+    double DurationMs,
+    [property: JsonConverter(typeof(JsonStringEnumConverter))] TestStatus Status,
+    string Message);
+
 /// <summary>测试项执行结果。</summary>
 public sealed class TestResult
 {
@@ -161,6 +170,12 @@ public sealed class TestResult
     public List<RawExchange> Raw { get; set; } = new();
     public DateTime StartTime { get; set; } = DateTime.Now;
     public double DurationMs { get; set; }
+
+    /// <summary>
+    /// 发生重测时，按顺序记录每一次尝试（最后一项就是本结果对应的那次）。只测一次时为 null。
+    /// </summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public List<StepAttempt>? Attempts { get; set; }
 
     /// <summary>根据测量值汇总状态：任一 FAIL 则 FAIL。</summary>
     public void JudgeFromMeasurements(string? passMessage = null)

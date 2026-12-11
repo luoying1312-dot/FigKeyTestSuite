@@ -265,6 +265,7 @@ public partial class MainViewModel : ObservableObject
             onMemoryPressure: () => OnUi(TrimUiBuffersForMemoryPressure),
             reportDirectory: () => TestLogDir);
         _memoryWatchdog.Start(TimeSpan.FromSeconds(60));
+        if (App.RenderChoice is { } render) Info("INFO", render.Description);
         StartEthStatusPolling();
         StartTempPolling();
     }

@@ -32,6 +32,9 @@ public partial class App : Application
     private int _showingExceptionDialog;
     private bool _automatedCli;
 
+    /// <summary>本次启动选定的渲染方式，由 MainViewModel 写进软件日志。</summary>
+    public static FigKeyTestSuite.Core.Diagnostics.RenderModeSelection.Choice? RenderChoice { get; private set; }
+
     protected override async void OnStartup(StartupEventArgs e)
     {
         if (e.Args.Length >= 2 && e.Args[0] == "--native-worker")
@@ -54,7 +57,7 @@ public partial class App : Application
         RegisterGlobalExceptionHandlers();
 
         string? project = null, demo = null, shot = null, inject = null, disable = null, script = null, editor = null, manualShot = null, nimaxShot = null;
-        string? docShots = null;
+        string? docShots = null, render = null;
         string? cycle = null, timeScale = null, rounds = null, interval = null, soakMinutes = null, soakResult = null;
         var midShot = 0.0;
         var tab = -1;
@@ -83,11 +86,19 @@ public partial class App : Application
                 case "--soak-result": soakResult = i + 1 < e.Args.Length ? e.Args[++i] : ""; break;
                 case "--midshot" when i + 1 < e.Args.Length: double.TryParse(e.Args[++i], System.Globalization.CultureInfo.InvariantCulture, out midShot); break;
                 case "--exit": exit = true; break;
+                case FigKeyTestSuite.Core.Diagnostics.RenderModeSelection.CommandLineSwitch when i + 1 < e.Args.Length: render = e.Args[++i]; break;
                 default:
                     if (ConfigStore.IsProjectFile(e.Args[i])) project = e.Args[i];
                     break;
             }
         }
+
+        // 必须在第一个窗口创建前设置。原因和切换方法见 RenderModeSelection。
+        RenderChoice = FigKeyTestSuite.Core.Diagnostics.RenderModeSelection.Resolve(
+            render, Environment.GetEnvironmentVariable(FigKeyTestSuite.Core.Diagnostics.RenderModeSelection.EnvVar));
+        System.Windows.Media.RenderOptions.ProcessRenderMode = RenderChoice.SoftwareOnly
+            ? System.Windows.Interop.RenderMode.SoftwareOnly
+            : System.Windows.Interop.RenderMode.Default;
 
         TimeSpan? soakDuration = null;
         if (soakMinutes is not null || soakResult is not null)

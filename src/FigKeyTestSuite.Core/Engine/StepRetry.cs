@@ -34,9 +34,11 @@ internal static class StepRetry
         var outcome = await once(ct).ConfigureAwait(false);
         var totalMs = outcome.Result.DurationMs;
         var attempt = 1;
+        var history = new List<StepAttempt>();
         while (attempt < attempts && outcome.Stopped && outcome.Result.Status == TestStatus.Fail && !ct.IsCancellationRequested)
         {
             log($"{item.Name}: attempt {attempt}/{attempts} failed ({outcome.Result.Message}), retesting");
+            history.Add(Snapshot(attempt, attempts, outcome.Result));
             if (delayMs > 0)
             {
                 try { await Task.Delay(delayMs, ct).ConfigureAwait(false); }
@@ -49,9 +51,15 @@ internal static class StepRetry
         }
         if (attempt > 1)
         {
+            // 测试数据里的重测记录（Retest.csv）从这里取，必须在改写耗时和消息之前留下最后一次的原始值
+            history.Add(Snapshot(attempt, attempts, outcome.Result));
+            outcome.Result.Attempts = history;
             outcome.Result.DurationMs = totalMs;
             outcome.Result.Message = $"[Attempt {attempt}/{attempts}] {outcome.Result.Message}".TrimEnd();
         }
         return outcome;
     }
+
+    private static StepAttempt Snapshot(int attempt, int attempts, TestResult result) =>
+        new(attempt, attempts, result.StartTime, result.DurationMs, result.Status, result.Message);
 }

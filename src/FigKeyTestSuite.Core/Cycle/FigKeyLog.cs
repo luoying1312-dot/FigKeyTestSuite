@@ -229,6 +229,17 @@ public sealed class FigKeyLog : IDisposable
 
     public string PlanPath => Path.Combine(Directory, $"{Stamp}_Plan.txt");
 
+    /// <summary>
+    /// 重测记录（GBK + CRLF）。客户模板里没有这个文件，所以只在真的发生重测时才创建，
+    /// Data.csv / Fail.csv 的格式保持不变（它们只记最终结果）。
+    /// </summary>
+    public string RetestPath => Path.Combine(Directory, $"{FilePrefix}{Stamp}_Retest.csv");
+    public const string RetestHeader = "Time,Module No.,DUT No.,Seq. No.,Function,Step No.,Attempt,Result,Duration(ms),Message";
+    private const int MaxRetestMessageChars = 2000;
+    private StreamWriter? _retest;
+    /// <summary>发生重测的步骤数（不是行数）。</summary>
+    public int RetestedSteps { get; private set; }
+
     private Stream CreateStream(string path, FileMode mode) =>
         _streamFactory?.Invoke(path, mode) ?? new FileStream(path, mode, FileAccess.Write, FileShare.Read);
 
@@ -582,6 +593,7 @@ public sealed class FigKeyLog : IDisposable
         try { _stepSummary.Record(station.Index, station.Module, SlotDut(station), round, time, function, item, result); }
         catch (Exception e) when (e is not OutOfMemoryException) { BusLogWriteFailures++; }
         WriteStepArtifacts(time, station, item, result);
+        WriteRetests(station, round, function, item, result);
         var type = item.Params.GetString("lv_type").Trim();
         if (IsCcu && type.StartsWith("TSNS", StringComparison.OrdinalIgnoreCase)) return;
 
@@ -608,6 +620,37 @@ public sealed class FigKeyLog : IDisposable
 
         static bool IsLinCheck(string type) =>
             type.Length == 4 && type.StartsWith("LIN", StringComparison.OrdinalIgnoreCase) && type[3] is >= '1' and <= '4';
+    }
+
+    /// <summary>一步发生过重测时，把每一次尝试写进 Retest.csv：哪一次失败、失败原因、最终第几次通过。</summary>
+    public void WriteRetests(CycleStation station, int round, string function, TestItemDefinition item, TestResult result)
+    {
+        if (result.Attempts is not { Count: > 1 } attempts) return;
+        var dut = IsCcu ? SlotDut(station) : station.Dut;
+        lock (_sync)
+        {
+            if (_syncDisposed) return;
+            try
+            {
+                if (_retest is null)
+                {
+                    _retest = Open(RetestPath);
+                    _retest.WriteLine(RetestHeader);
+                }
+                foreach (var a in attempts)
+                {
+                    var message = Clean(a.Message);
+                    if (message.Length > MaxRetestMessageChars) message = message[..MaxRetestMessageChars] + "...";
+                    _retest.WriteLine(string.Join(",",
+                        a.StartTime.ToString("yy'/'MM'/'dd HH':'mm':'ss'.'fff", CultureInfo.InvariantCulture),
+                        station.Module, Clean(dut), round.ToString(CultureInfo.InvariantCulture), Clean(function), Clean(item.Name),
+                        $"{a.Attempt}/{a.MaxAttempts}", ResultText(a.Status),
+                        a.DurationMs.ToString("0", CultureInfo.InvariantCulture), message));
+                }
+                RetestedSteps++;
+            }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException) { BusLogWriteFailures++; }
+        }
     }
 
     /// <summary>RawExchange.Channel：执行器附带的 iperf3 打流原始输出（Request = 交换机上的日志文件名，Response = 全文）。</summary>
@@ -1094,6 +1137,8 @@ public sealed class FigKeyLog : IDisposable
                 try { _fail?.Dispose(); }
                 catch (Exception ex) { errors.Add(ex); }
                 try { _errorLog?.Dispose(); }
+                catch (Exception ex) { errors.Add(ex); }
+                try { _retest?.Dispose(); }
                 catch (Exception ex) { errors.Add(ex); }
                 foreach (var w in _data.Values)
                 {
