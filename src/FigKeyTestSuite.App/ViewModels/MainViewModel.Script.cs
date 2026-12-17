@@ -2,6 +2,7 @@ using System.IO;
 using System.Globalization;
 using CommunityToolkit.Mvvm.Input;
 using FigKeyTestSuite.App.Localization;
+using FigKeyTestSuite.Core;
 using FigKeyTestSuite.Core.Comm.Can;
 using FigKeyTestSuite.Core.Comm.Uds;
 using FigKeyTestSuite.Core.Engine;
@@ -60,21 +61,29 @@ public partial class MainViewModel
     public string ScriptInfo => $"{SelectedProfile?.DisplayName} · {KindLabel}";
     public string ScriptToolTip => _script is null ? Loc.T("Script.LoadTip") : Loc.F("Script.InfoTip", _script.Path, _script.Groups.Count, _script.Items.Count);
 
-    public string DefaultScriptPath(ProductProfile profile, TestKind kind) =>
-        Path.Combine(ScriptsDir, ScriptTemplateWriter.DefaultFileName(profile, kind));
+    /// <summary>软件自带的唯一示例脚本（scripts\Demo.xlsx）。</summary>
+    public const string DemoScriptFileName = "Demo.xlsx";
+    public string DemoScriptPath => Path.Combine(ScriptsDir, DemoScriptFileName);
+    private string DemoScriptPathIfPresent => File.Exists(DemoScriptPath) ? DemoScriptPath : "";
 
-    /// <summary>为每款产品生成 EE / EMC / DV 默认脚本（已存在的不覆盖，用户的修改会保留）。</summary>
-    private void EnsureDefaultScripts()
+    /// <summary>未指定工程时默认打开的工程：程序目录 projects\酷翼CCU\酷翼CCU.fk（与台架脚本放在一起）。</summary>
+    public static string DefaultProjectFile =>
+        Path.Combine(AppContext.BaseDirectory, "projects", "酷翼CCU", "酷翼CCU" + ConfigStore.ProjectExtension);
+
+    /// <summary>
+    /// 产品模板脚本（仅命令行演示切换测试类型时使用）。按需生成到本机数据目录，
+    /// 不再写进安装目录的 scripts，软件自带脚本只保留 Demo。
+    /// </summary>
+    public string DefaultScriptPath(ProductProfile profile, TestKind kind) =>
+        Path.Combine(AppPaths.LocalDataDir, "DefaultScripts", ScriptTemplateWriter.DefaultFileName(profile, kind));
+
+    private string EnsureDefaultScript(ProductProfile profile, TestKind kind)
     {
-        foreach (var profile in Profiles)
-        foreach (var kind in Enum.GetValues<TestKind>())
-        {
-            if (profile.Items.Count == 0) continue;      // 序列全部来自原有工作簿的产品（DV 原始工作簿）没有默认脚本
-            var path = DefaultScriptPath(profile, kind);
-            if (File.Exists(path)) continue;
-            try { ScriptTemplateWriter.Write(profile, kind, path); }
-            catch (Exception e) { Info("ERROR", $"Could not generate default script {Path.GetFileName(path)}: {e.Message}"); }
-        }
+        var path = DefaultScriptPath(profile, kind);
+        if (File.Exists(path) || profile.Items.Count == 0) return path;   // DV 原始工作簿产品没有模板脚本
+        try { ScriptTemplateWriter.Write(profile, kind, path); }
+        catch (Exception e) { Info("ERROR", $"Could not generate default script {Path.GetFileName(path)}: {e.Message}"); }
+        return path;
     }
 
     private TestScript? TryLoadScript(string path)
@@ -179,8 +188,7 @@ public partial class MainViewModel
     public int ManualStationIndex { get; set; }
 
     /// <summary>Manual 窗口默认待加载脚本路径（独立于主界面当前加载的自动脚本）。</summary>
-    public string DefaultManualScriptPath =>
-        SelectedProfile is { } profile ? DefaultScriptPath(profile, DefaultTestKind) : "";
+    public string DefaultManualScriptPath => DemoScriptPathIfPresent;
 
     /// <summary>仅设置待加载脚本路径（显示在 Config 路径框），不解析不加载，点击 🔄 刷新后才真正加载。</summary>
     public void SetPendingScriptPath(string path)
@@ -317,8 +325,10 @@ public partial class MainViewModel
     [RelayCommand]
     private void OpenScriptsDir() => OpenDirectoryInExplorer(ScriptsDir, "script folder");
 
+    private bool CanStartScript() => HasLoadedScript && !IsRunning && !IsShuttingDown;
+
     /// <summary>启动：执行脚本里勾选的步骤。单 DUT 按顺序执行；DV 类型下所有启用的工位并行执行。</summary>
-    [RelayCommand]
+    [RelayCommand(CanExecute = nameof(CanStartScript))]
     private Task StartAsync()
     {
         if (IsRunning || _loading || IsShuttingDown) return Task.CompletedTask;
@@ -344,7 +354,10 @@ public partial class MainViewModel
             return Task.CompletedTask;
         }
         // 加载了循环脚本：按循环表分阶段供电并执行，日志按 FigKey TestLog 的格式存放
-        if (HasCycle) return RunCycleAsync();
+        // 模拟测试：每次启动前都必须由操作员确认（放在参数校验之后，确认后立即开始）
+        if (HasCycle) return ConfirmSimulationStart() ? RunCycleAsync() : Task.CompletedTask;
+        // 启用了 IO 测试/休眠切换但没有加载电源脚本：同样按 IO 切换测试和休眠（唤醒用 Initial 表，休眠用 Sleep 表），不再只跑测试序列
+        if (UsesIoWorkSleepWithoutPowerConfig) return RunCycleAsync(ioWorkSleep: true);
         if (!int.TryParse(LoopCountText?.Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out var count) || count < 0)
         {
             RunInfoText = Loc.T("Script.Start.RoundsInvalid");
@@ -398,10 +411,16 @@ public partial class MainViewModel
             var unavailableCount = selectedItems.Count(ExcelScriptLoader.IsUnavailable);
             if (unavailableCount > 0)
             {
-                selectedItems = selectedItems.Where(item => !ExcelScriptLoader.IsUnavailable(item)).ToList();
-                Info("WARN", $"Skipped {unavailableCount} step(s) missing bench data in non-cycle run.");
+                Info("WARN", $"{unavailableCount} selected step(s) lack bench data and cannot run.");
+                if (unavailableCount == selectedItems.Count)
+                {
+                    RunInfoText = Loc.F("Cycle.Run.MissingSkippedSuffix", unavailableCount).Trim(' ', '·');
+                    OverallText = "SKIP";
+                    return Task.CompletedTask;
+                }
             }
         }
+        if (!ConfirmSimulationStart()) return Task.CompletedTask;
         return RunRoundsAsync(IsDv ? RunMode.DvPvAuto : RunMode.EeBatch, selectedItems, count, duration, startRound: startRound);
     }
 
@@ -414,7 +433,7 @@ public partial class MainViewModel
         _script?.Path
         ?? (!string.IsNullOrWhiteSpace(_pendingScriptPath)
             ? _pendingScriptPath
-            : (SelectedProfile is { } profile ? DefaultScriptPath(profile, Project.TestKind) : ""));
+            : DemoScriptPathIfPresent);
 
     /// <summary>调试单步用的设备连接：单 DUT 的连接，DV 类型下是选中工位的连接。</summary>
     private FigKeyTestSuite.Core.Engine.DeviceHub? DebugHub => IsDv ? StationHub(SelectedStation) : Hub;

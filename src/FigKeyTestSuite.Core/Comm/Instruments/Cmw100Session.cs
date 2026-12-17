@@ -55,11 +55,12 @@ internal sealed partial class Cmw100Session(string address)
 
             if (RequiresOpcSync(command))
             {
-                // Synchronize ARB waveform loading with *OPC? while keeping GPRF:GEN1 state untouched
-                // (matches LabVIEW sequence; toggling GEN1 OFF/ON around 80 MHz 11ac VHT causes 100% PER).
+                // Synchronize waveform loading and WLAN/measurement standard or bandwidth reconfigurations with *OPC?
+                // while keeping GPRF:GEN1 state untouched (toggling GEN1 OFF/ON around 80 MHz 11ac VHT causes 100% PER).
                 await _session.WriteAsync(command, ct).ConfigureAwait(false);
                 await RequireOperationCompletedAsync(command, ct).ConfigureAwait(false);
-                await Task.Delay(150, ct).ConfigureAwait(false);
+                if (command.Contains("ARB:FILE", StringComparison.OrdinalIgnoreCase))
+                    await Task.Delay(150, ct).ConfigureAwait(false);
             }
             else
             {
@@ -74,7 +75,9 @@ internal sealed partial class Cmw100Session(string address)
     }
 
     internal static bool RequiresOpcSync(string command) =>
-        command.Contains("ARB:FILE", StringComparison.OrdinalIgnoreCase);
+        command.Contains("ARB:FILE", StringComparison.OrdinalIgnoreCase) ||
+        command.Contains("ISIGnal:STANdard", StringComparison.OrdinalIgnoreCase) ||
+        command.Contains("ISIGnal:BWIDth", StringComparison.OrdinalIgnoreCase);
 
     internal async Task<(string Reply, string Readback)> RetuneWifiCh155Async(CancellationToken ct)
     {

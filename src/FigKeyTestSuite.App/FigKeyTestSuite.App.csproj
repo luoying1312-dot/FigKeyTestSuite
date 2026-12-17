@@ -9,7 +9,20 @@
   </ItemGroup>
 
   <ItemGroup>
+    <Content Include="..\..\CHANGELOG.md" Link="CHANGELOG.md">
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </Content>
+    <!-- 软件自带脚本只有 scripts\Demo.xlsx -->
     <Content Include="scripts\**\*.xlsx">
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </Content>
+    <!-- 默认工程 酷翼CCU.fk 与它引用的台架序列放在同一目录，工程内用相对路径 -->
+    <Content Include="projects\**\*.fk;projects\**\*.xlsx">
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </Content>
+    <!-- 台架配置（酷翼 161 台架包）随软件输出到 profiles\；安装包对 profiles 只在文件不存在时写入 -->
+    <Content Include="bench\**\*.json">
+      <Link>profiles\%(RecursiveDir)%(Filename)%(Extension)</Link>
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
     </Content>
   </ItemGroup>
@@ -27,11 +40,13 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <UseWPF>true</UseWPF>
     <ApplicationIcon>Assets\FigKeyLogo.ico</ApplicationIcon>
+    <!-- asInvoker：普通用户无需管理员权限即可启动 -->
+    <ApplicationManifest>app.manifest</ApplicationManifest>
     <AssemblyName>FigKey Test Suite</AssemblyName>
     <RootNamespace>FigKeyTestSuite.App</RootNamespace>
     <Product>FigKey Test Suite</Product>
     <AssemblyTitle>FigKey Test Suite</AssemblyTitle>
-    <Version>1.0.0</Version>
+    <Version>1.2.25</Version>
   </PropertyGroup>
 
 </Project>

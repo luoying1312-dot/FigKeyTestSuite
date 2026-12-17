@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.Diagnostics;
 using System.Globalization;
 using System.Net.NetworkInformation;
 using System.Text.Json.Nodes;
@@ -18,6 +19,20 @@ namespace FigKeyTestSuite.Core.Scripts;
 public sealed class ScriptUdsExecutor : ITestExecutor
 {
     public string Key => ScriptFormat.UdsExecutor;
+
+    private const int MaxRoutineInProgressWaitMs = 5000;
+    private const int MaxRoutineInProgressPolls = 25;
+    private const int DefaultRoutinePollIntervalMs = 200;
+
+    /// <summary>
+    /// 判定响应是否为 UDS RoutineControl(0x31) RequestRoutineResults(0x03) 的“正在执行中”状态（字节 4 = 0x05）。
+    /// 例如 GNSS_PPS_1P8 PWM_Read（1 Hz 脉冲测量约需 2 s）或 ReadGNSS / GNSSInfo_ReS 尚未采样完成时会返回 71 03 XX YY 05 ...。
+    /// </summary>
+    internal static bool IsRoutineInProgress(byte[] request, byte[] response) =>
+        request.Length >= 4 && request[0] == 0x31 && request[1] == 0x03 &&
+        response.Length >= 5 && response[0] == 0x71 && response[1] == 0x03 &&
+        response[2] == request[2] && response[3] == request[3] &&
+        response[4] == 0x05;
 
     public async Task ExecuteAsync(TestItemDefinition item, TestResult result, TestContext ctx, CancellationToken ct)
     {
@@ -156,21 +171,35 @@ public sealed class ScriptUdsExecutor : ITestExecutor
                 return;
             }
 
-            // 2) Wait settle delay then poll 31 03 XX YY up to retryCount attempts
+            // 2) Wait settle delay then poll 31 03 XX YY up to retryCount completed attempts.
+            //    When ECU replies 71 03 <RID> 05 (Routine In Progress), keep polling up to 5 s without consuming retryCount.
             List<Measurement>? lastMeasures = null;
-            for (var attempt = 1; attempt <= retryCount; attempt++)
+            var inProgressClock = Stopwatch.StartNew();
+            var inProgressPolls = 0;
+            var pollDelayMs = retryDelayMs > 0 ? retryDelayMs : DefaultRoutinePollIntervalMs;
+            var completedAttempts = 0;
+            while (completedAttempts < retryCount)
             {
-                if (retryDelayMs > 0)
-                    await Task.Delay(retryDelayMs, ct).ConfigureAwait(false);
+                if (retryDelayMs > 0 || inProgressPolls > 0)
+                    await Task.Delay(pollDelayMs, ct).ConfigureAwait(false);
                 try
                 {
                     var resp = await SendOnceAsync(resultRequest, expect).ConfigureAwait(false);
                     lastMeasures = BuildMeasurements(resp, out var allPassed);
                     if (allPassed) break;
+                    if (IsRoutineInProgress(resultRequest, resp) &&
+                        inProgressClock.ElapsedMilliseconds < MaxRoutineInProgressWaitMs &&
+                        inProgressPolls < MaxRoutineInProgressPolls)
+                    {
+                        inProgressPolls++;
+                        continue;
+                    }
+                    completedAttempts++;
                 }
                 catch (Exception e) when (e is Comm.Uds.UdsNegativeResponseException or TimeoutException)
                 {
-                    if (attempt >= retryCount) throw;
+                    completedAttempts++;
+                    if (completedAttempts >= retryCount) throw;
                 }
             }
             if (lastMeasures is not null)
@@ -190,19 +219,39 @@ public sealed class ScriptUdsExecutor : ITestExecutor
 
         List<Measurement>? finalMeasures = null;
         var maxAttempts = ctx.Simulated ? 1 : retryCount;
-        for (var attempt = 1; attempt <= maxAttempts; attempt++)
+        var regularInProgressClock = Stopwatch.StartNew();
+        var regularInProgressPolls = 0;
+        var regularPollDelayMs = retryDelayMs > 0 ? retryDelayMs : DefaultRoutinePollIntervalMs;
+        var regularCompleted = 0;
+        var firstSend = true;
+        while (regularCompleted < maxAttempts)
         {
-            if (attempt > 1 && retryDelayMs > 0)
-                await Task.Delay(retryDelayMs, ct).ConfigureAwait(false);
+            if (!firstSend)
+            {
+                var waitMs = regularInProgressPolls > 0 ? regularPollDelayMs : retryDelayMs;
+                if (waitMs > 0)
+                    await Task.Delay(waitMs, ct).ConfigureAwait(false);
+            }
+            firstSend = false;
             try
             {
                 var resp = await SendOnceAsync(request, expect).ConfigureAwait(false);
                 finalMeasures = BuildMeasurements(resp, out var allPassed);
                 if (allPassed) break;
+                if (!ctx.Simulated &&
+                    IsRoutineInProgress(request, resp) &&
+                    regularInProgressClock.ElapsedMilliseconds < MaxRoutineInProgressWaitMs &&
+                    regularInProgressPolls < MaxRoutineInProgressPolls)
+                {
+                    regularInProgressPolls++;
+                    continue;
+                }
+                regularCompleted++;
             }
             catch (Exception e) when (e is Comm.Uds.UdsNegativeResponseException or TimeoutException)
             {
-                if (attempt >= maxAttempts) throw;
+                regularCompleted++;
+                if (regularCompleted >= maxAttempts) throw;
             }
         }
         if (finalMeasures is not null)
@@ -225,6 +274,21 @@ public sealed class ScriptUdsExecutor : ITestExecutor
         request[0] == 0x31 && request[1] == 0x01 &&
         request[2] == 0xC0 && request[3] == 0x0C &&
         request[4] == 0x01 && request[5] is >= 0x05 and <= 0x09 &&
+        request[6] == 0x00;
+
+    internal static bool IsLegacyCameraOpenRequest(ReadOnlySpan<byte> request) =>
+        request.Length == 7 &&
+        request[0] == 0x31 && request[1] == 0x01 &&
+        request[2] == 0xC0 && request[3] == 0x0C &&
+        request[4] == 0x01 && request[5] is >= 0x05 and <= 0x09 &&
+        request[6] == 0x01;
+
+    /// <summary>ABT&amp;CDD 双Link 取消显示图片 (31 01 C0 15 01 07 00)：关闭全屏测试图后需给 Android HMI 留出恢复摄像头界面的时间，避免紧随其后的 DMS_Open_Req 丢失。</summary>
+    internal static bool IsLegacyAbtCancelImageRequest(ReadOnlySpan<byte> request) =>
+        request.Length == 7 &&
+        request[0] == 0x31 && request[1] == 0x01 &&
+        request[2] == 0xC0 && request[3] == 0x15 &&
+        request[4] == 0x01 && request[5] == 0x07 &&
         request[6] == 0x00;
 
     internal static bool IsLegacySleepDefaultSessionRequest(ReadOnlySpan<byte> request, TestItemDefinition item) =>
@@ -271,12 +335,41 @@ public sealed class ScriptUdsExecutor : ITestExecutor
             return;
         }
 
+        // 剧本中 R45~R47 (#AVM_Open_Req / #Wait_500) 被注释后，取消显示图片与 DMS_Open_Req 间隔仅 14 ms；
+        // 补回 500 ms 稳定间隔，防止 Android HMI 尚未退出测试图导致 DMS 画面黑屏。
+        if (IsLegacyAbtCancelImageRequest(request))
+        {
+            await Task.Delay(500, ct).ConfigureAwait(false);
+            return;
+        }
+
+        // 连续打开 DMS/OMS1/OMS2/NGX 摄像头时留出 150 ms 间隔（贴近 LabVIEW 步骤节奏），避免 SoC 摄像头管线并发丢指令。
+        if (IsLegacyCameraOpenRequest(request))
+        {
+            await Task.Delay(150, ct).ConfigureAwait(false);
+            return;
+        }
+
         // Match Sleep sheet R20 (Wait_500 after DCAN(U)::Sleep 10 01) so the ECU processes
         // default-session sleep transition before Sleep-T cuts IGON_CDCU.
         if (IsLegacySleepDefaultSessionRequest(request, item))
         {
             await Task.Delay(500, ct).ConfigureAwait(false);
         }
+    }
+
+    /// <summary>
+    /// 原台架 LabVIEW <c>Subvi\ADC_To_Temp.vi</c> 公式节点的 NTC 换算（判定表 "T@" 前缀）：
+    /// Temp = 1/(1/298.15 + log((5600*(Vol_raw*5/4095)/(3.3-Vol_raw*5/4095))/10000)/3435) - 273.15。
+    /// 12 位 ADC、5 V 量程折算电压，5.6 kΩ 分压、3.3 V 供电求 NTC 阻值，B=3435、R25=10 kΩ。
+    /// LabVIEW 公式节点的 log() 以 10 为底（自然对数是 ln()），这里照原样使用 Log10，保证与原台架读数一致。
+    /// 电压不低于 3.3 V 时结果为 NaN，判定为失败。
+    /// </summary>
+    internal static double LegacyNtcTemperature(double raw)
+    {
+        var volts = raw * 5 / 4095;
+        var ohms = 5600 * volts / (3.3 - volts);
+        return 1 / (1 / 298.15 + Math.Log10(ohms / 10000) / 3435) - 273.15;
     }
 
     /// <summary>按一条判定规则从响应里取值并判定。</summary>
@@ -329,6 +422,8 @@ public sealed class ScriptUdsExecutor : ITestExecutor
                 return Measurement.Text(name, $"The response has only {response.Length} bytes. Cannot extract {spec}.", null, false);
             }
             var value = raw * judge.GetDouble("factor", 1) + judge.GetDouble("offset", 0);
+            // 判定表 "T@" 前缀：原始 ADC 值按 LabVIEW ADC_To_Temp.vi 换算成 NTC 温度（如 BUB_CELL_NTC_DET_ReS）
+            if (upperTag == "T") value = LegacyNtcTemperature(value);
             double? min = judge["min"].TryGetNumber(out var lo) ? lo : null;
             double? max = judge["max"].TryGetNumber(out var hi) ? hi : null;
             var unit = judge.GetString("unit");
@@ -503,6 +598,8 @@ public static class SimulatedData
     {
         var data = pattern.Fill(minLength);
         if (judges is null) return data;
+        // 射频类判据（ASC|n / CC|n / M|n）读取的是同一段 ASCII 文本里的第 n 个数，先收集，循环结束后合成整段文本
+        var asciiFields = new List<(int From, int Length, string Family, int Index, double Raw)>();
         foreach (var node in judges)
         {
             if (node is not JsonObject judge) continue;
@@ -526,6 +623,11 @@ public static class SimulatedData
                 var factor = judge.GetDouble("factor", 1);
                 var raw = factor == 0 ? 0 : (target - judge.GetDouble("offset", 0)) / factor;
                 var tag = judge.GetString("tag").Trim().ToUpperInvariant();
+                if (TryAsciiFieldTag(tag, out var family, out var fieldIndex))
+                {
+                    asciiFields.Add((from, spec.Length, family, fieldIndex, raw));
+                    continue;
+                }
                 if (tag == "I16_F" && length == 4)
                 {
                     var intPart = (short)Math.Clamp(Math.Truncate(raw), short.MinValue, short.MaxValue);
@@ -589,7 +691,44 @@ public static class SimulatedData
                 }
             }
         }
+        foreach (var group in asciiFields.GroupBy(f => (f.From, f.Family)))
+        {
+            var values = new SortedDictionary<int, double>();
+            foreach (var field in group) values[field.Index] = field.Raw;
+            var count = values.Keys.Max() + 1;
+            string Num(int i) => (values.TryGetValue(i, out var v) ? v : 0).ToString("0.###", CultureInfo.InvariantCulture);
+            var all = Enumerable.Range(0, count).Select(Num).ToList();
+            var text = group.Key.Family switch
+            {
+                // 逗号分隔的 AT 应答：解析时去掉冒号前缀后按逗号取第 n 项；只有一项时补一个逗号
+                "ASC" => "+SIM:" + string.Join(",", count == 1 ? new List<string> { all[0], "0" } : all) + "\r\n",
+                // V2X：取 Min / Max RSSI 两行第 n 个数的平均值
+                "M" => "Min RSSI: " + string.Join(" ", all) + "\r\nMax RSSI: " + string.Join(" ", all) + "\r\n",
+                // CC：文本里出现的第 n 个数
+                _ => string.Join(" ", all),
+            };
+            var bytes = System.Text.Encoding.ASCII.GetBytes(text);
+            var limit = group.Max(f => f.Length);
+            if (limit > 0 && bytes.Length > limit) bytes = bytes[..limit];
+            var start = group.Key.From;
+            if (start + bytes.Length > data.Length) Array.Resize(ref data, start + bytes.Length);
+            // 区域里原有的模板填充字节清掉，避免多余的数字干扰按序号取数
+            var clearTo = limit > 0 ? Math.Min(data.Length, start + limit) : data.Length;
+            Array.Clear(data, start, clearTo - start);
+            Array.Copy(bytes, 0, data, start, bytes.Length);
+        }
         return data;
+    }
+
+    private static bool TryAsciiFieldTag(string upperTag, out string family, out int index)
+    {
+        family = "";
+        index = -1;
+        var parts = upperTag.Split('|', StringSplitOptions.TrimEntries);
+        if (parts.Length < 2 || parts[0] is not ("ASC" or "CC" or "M")) return false;
+        if (!int.TryParse(parts[1], NumberStyles.Integer, CultureInfo.InvariantCulture, out index) || index < 0) return false;
+        family = parts[0];
+        return true;
     }
 }
 

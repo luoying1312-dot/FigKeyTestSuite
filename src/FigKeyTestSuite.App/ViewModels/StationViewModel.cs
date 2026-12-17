@@ -284,7 +284,8 @@ public sealed class StationMatrixRow
 public partial class StationViewModel : ObservableObject
 {
     public const int MaxResultRows = 2000;
-    public const int MaxTraceRows = 3000;
+    /// <summary>每个 Module 结果表最多保留的行数。一轮 FCT（约 1000 步）展开后约 1500 行，留足余量保证整轮可查。</summary>
+    public const int MaxTraceRows = 5000;
     private readonly Dictionary<string, StationStepCell> _cellById = new(StringComparer.OrdinalIgnoreCase);
 
     public StationConfig Config { get; }
@@ -300,6 +301,8 @@ public partial class StationViewModel : ObservableObject
     public Dictionary<string, TestStatus> ItemStatus { get; } = new();
     public RunRecord? LastRun { get; set; }
     public string CurrentItemId { get; private set; } = "";
+    public string? LastPhaseCounter { get; internal set; }
+    public string StepCounter => !Enabled ? "—" : LastPhaseCounter ?? $"{Done} / {Total}";
     public double? LatestVolt { get; private set; }
     public double? LatestTemp { get; private set; }
     public double? LatestCabinetTemp { get; private set; }
@@ -348,8 +351,8 @@ public partial class StationViewModel : ObservableObject
     // 按“工位 × 轮次”统计的最终结果次数：一轮里任一项失败记 FAIL，全部通过记 PASS，没有通过项也没有失败项记 WARN。
     // 与上面的测试项计数分开，跨轮累计；只在重新载入步骤（新一批测试开始）时清零。
     [ObservableProperty, NotifyPropertyChangedFor(nameof(ModuleTabStatus))] private int _finalPassCount;
-    [ObservableProperty, NotifyPropertyChangedFor(nameof(ModuleTabStatus))] private int _finalFailCount;
-    [ObservableProperty] private int _finalWarnCount;
+    [ObservableProperty, NotifyPropertyChangedFor(nameof(ModuleTabStatus), nameof(OverallLabel))] private int _finalFailCount;
+    [ObservableProperty, NotifyPropertyChangedFor(nameof(ModuleTabStatus), nameof(OverallLabel))] private int _finalWarnCount;
     [ObservableProperty, NotifyPropertyChangedFor(nameof(ModuleTabStatus))] private bool _hasRunningFailWarning;
     private bool _roundHasResult, _roundHasPass, _roundHasFail;
 
@@ -395,15 +398,22 @@ public partial class StationViewModel : ObservableObject
     public TestStatus ModuleTabStatus => !Enabled ? TestStatus.NotRun
         : IsBusy ? (HasRunningFailWarning ? TestStatus.Warn : TestStatus.Running)
         : FailCount > 0 || FinalFailCount > 0 || Overall is "FAIL" or "ERROR" or "ABORT" ? TestStatus.Fail
+        : Overall == "PARTIAL" || FinalWarnCount > 0 ? TestStatus.Warn
         : (Done > 0 || FinalPassCount > 0) && Overall == "PASS" ? TestStatus.Pass
         : TestStatus.NotRun;
 
+    private readonly Func<UtsBenchConfig>? _getUts;
+
     /// <summary>启用状态变化（用于刷新汇总）。</summary>
     public event Action? EnabledChanged;
-    /// <summary>工位配置变化（名称、启用状态或 ECU IP）。</summary>
+    /// <summary>工位配置变化（名称、启用状态、ECU IP 或 TX IP）。</summary>
     public event Action? ConfigChanged;
 
-    public StationViewModel(StationConfig config) => Config = config;
+    public StationViewModel(StationConfig config, Func<UtsBenchConfig>? getUts = null)
+    {
+        Config = config;
+        _getUts = getUts;
+    }
 
     public string Name
     {
@@ -431,7 +441,10 @@ public partial class StationViewModel : ObservableObject
 
     [GeneratedRegex(@"^(Station|DUT|Module|工位)\s*_?\d+$", RegexOptions.IgnoreCase)]
     private static partial Regex DefaultStationNameRegex();
-    public string OverallLabel => Overall;
+    // 卡片标题是整批判定。保留 Overall 供本轮统计和每轮报告使用。
+    public string OverallLabel => Overall is "ERROR" or "ABORT" ? Overall
+        : FinalFailCount > 0 ? "FAIL"
+        : FinalWarnCount > 0 && Overall == "PASS" ? "WARN" : Overall;
 
     public bool Enabled
     {
@@ -504,8 +517,52 @@ public partial class StationViewModel : ObservableObject
         }
     }
 
+    /// <summary>该工位 EthP7（100M TX 直连）源网卡 IP 或末段尾号，存于 <see cref="UtsBenchConfig.TxIpEndP7"/>。</summary>
+    public string TxIpEndP7
+    {
+        get => ReadUtsStationList(uts => uts.TxIpEndP7);
+        set => WriteUtsStationList(uts => uts.TxIpEndP7, value, nameof(TxIpEndP7));
+    }
+
+    /// <summary>该工位 EthP8（T1 VLAN）源网卡 IP 或末段尾号，存于 <see cref="UtsBenchConfig.TxIpEndP8"/>。</summary>
+    public string TxIpEndP8
+    {
+        get => ReadUtsStationList(uts => uts.TxIpEndP8);
+        set => WriteUtsStationList(uts => uts.TxIpEndP8, value, nameof(TxIpEndP8));
+    }
+
+    /// <summary>导入外部台架配置后刷新工位 TX IP 绑定显示。</summary>
+    internal void NotifyTxIpsChanged()
+    {
+        OnPropertyChanged(nameof(TxIpEndP7));
+        OnPropertyChanged(nameof(TxIpEndP8));
+    }
+
+    private string ReadUtsStationList(Func<UtsBenchConfig, List<string>> selector)
+    {
+        var uts = _getUts?.Invoke();
+        if (uts is null || Index < 0) return "";
+        uts.EnsureStationBts();
+        var list = selector(uts);
+        return Index < list.Count ? list[Index] ?? "" : "";
+    }
+
+    private void WriteUtsStationList(Func<UtsBenchConfig, List<string>> selector, string? value, string propertyName)
+    {
+        var uts = _getUts?.Invoke();
+        if (uts is null || Index < 0) return;
+        uts.EnsureStationBts();
+        var list = selector(uts);
+        if (Index >= list.Count) return;
+        var next = (value ?? "").Trim();
+        if (string.Equals(list[Index], next, StringComparison.Ordinal)) return;
+        list[Index] = next;
+        OnPropertyChanged(propertyName);
+        ConfigChanged?.Invoke();
+    }
+
     /// <summary>设置本轮实际执行的步骤数，并重建本工位的测试项状态单元。</summary>
-    public void SetSteps(IReadOnlyCollection<TestItemDefinition> sequence)
+    public void SetSteps(IReadOnlyCollection<TestItemDefinition> sequence, bool resetBatch = true)
     {
         Total = sequence.Count;
         BatchPercent = 0;
@@ -526,15 +583,49 @@ public partial class StationViewModel : ObservableObject
             StepCells.Add(cell);
             _cellById[item.Id] = cell;
         }
-        ResetFinalCounts();
+        if (resetBatch) ResetFinalCounts();
         Reset();
     }
 
     private int _traceRowCounter;
 
+    // 配置窗口重建测试树时会清空结果集合。仅保留有上限的界面数据，不恢复连接或设备状态。
+    internal Action<StationViewModel> CaptureResultDisplay()
+    {
+        var results = Results.ToArray();
+        var traces = TraceRows.ToArray();
+        var statuses = ItemStatus.ToArray();
+        var cells = StepCells.ToArray();
+        var counters = (Done, Total, PassCount, FailCount, WarnCount, FinalPassCount, FinalFailCount, FinalWarnCount);
+        var display = (LastRun, Mis, Overall, CurrentStep, BatchPercent, BatchPercentText, BatchProgressText, _traceRowCounter, LastPhaseCounter);
+        return station =>
+        {
+            station.Results.Clear();
+            station.Results.AddRange(results);
+            station.TraceRows.Clear();
+            foreach (var row in traces) station.TraceRows.Add(row);
+            station.ItemStatus.Clear();
+            foreach (var (id, status) in statuses) station.ItemStatus[id] = status;
+            station.StepCells.Clear();
+            station._cellById.Clear();
+            foreach (var cell in cells)
+            {
+                cell.Enabled = station.Enabled;
+                cell.StationName = station.DisplayName;
+                station.StepCells.Add(cell);
+                station._cellById[cell.ItemId] = cell;
+            }
+            (station.Done, station.Total, station.PassCount, station.FailCount, station.WarnCount,
+                station.FinalPassCount, station.FinalFailCount, station.FinalWarnCount) = counters;
+            (station.LastRun, station.Mis, station.Overall, station.CurrentStep, station.BatchPercent,
+                station.BatchPercentText, station.BatchProgressText, station._traceRowCounter, station.LastPhaseCounter) = display;
+        };
+    }
+
     /// <summary>清空运行状态（开始新一轮执行前，或切换产品 / 工程后）。</summary>
     public void Reset()
     {
+        LastPhaseCounter = null;
         _traceRowCounter = 0;
         Results.Clear();
         TraceRows.Clear();

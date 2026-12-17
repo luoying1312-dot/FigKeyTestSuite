@@ -440,7 +440,10 @@ public sealed class ScriptTests : IAsyncLifetime
         bus.StartCyclic(2, new CanFrame(0x111, new byte[] { 0x02 }), 20);
         bus.StartCyclic(3, new CanFrame(0x222, new byte[] { 0x03 }), 20);
         Assert.Equal(2, bus.CyclicCount);
-        await Task.Delay(260);
+        // 等到至少 6 帧（约 120 ms）再停；全量并发负载下固定等 260 ms 偶尔只收到 5 帧
+        var deadline = DateTime.UtcNow.AddSeconds(3);
+        while (seen.Count(f => f.Id == 0x111 && f.Data[0] == 0x02) < 6 && DateTime.UtcNow < deadline)
+            await Task.Delay(20);
         Assert.Equal(0, bus.StopCyclic(1));
         Assert.Equal(1, bus.StopCyclic(2));
         Assert.Equal(1, bus.CyclicCount);

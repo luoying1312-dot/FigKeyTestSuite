@@ -173,22 +173,75 @@ public sealed class StationManager : IAsyncDisposable
         ValidateCollector(enabled, profile, project, items);
     }
 
+    public DvBatch BeginDvBatch()
+    {
+        BeginOperation();
+        return new DvBatch(this);
+    }
+
+    /// <summary>多个独立记录的轮次共用工位连接，整个批次结束后释放诊断会话和脚本周期报文。</summary>
+    public sealed class DvBatch : IAsyncDisposable
+    {
+        private readonly StationManager _manager;
+        private readonly SemaphoreSlim _gate = new(1);
+        private bool _disposed;
+        internal StationRuntime[]? Participants { get; set; }
+
+        internal DvBatch(StationManager manager) => _manager = manager;
+
+        public async Task<IReadOnlyList<RunRecord>> RunRoundAsync(ProductProfile profile, TestProject project,
+            IReadOnlyList<TestItemDefinition> items, CancellationToken cancellationToken, TestCycle? cycle, Action? onStationsStarting = null)
+        {
+            await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
+            try
+            {
+                ObjectDisposedException.ThrowIf(_disposed, this);
+                return await _manager.RunDvCoreAsync(profile, project, items, cancellationToken, cycle, onStationsStarting, this).ConfigureAwait(false);
+            }
+            finally { _gate.Release(); }
+        }
+
+        public async ValueTask DisposeAsync()
+        {
+            await _gate.WaitAsync().ConfigureAwait(false);
+            try
+            {
+                if (_disposed) return;
+                _disposed = true;
+                try
+                {
+                    if (Participants is { } stations)
+                        await Task.WhenAll(stations.Select(s => s.Engine.FinishDiagnosticAndCanAsync())).ConfigureAwait(false);
+                }
+                finally { Volatile.Write(ref _manager._busy, 0); }
+            }
+            finally { _gate.Release(); }
+        }
+    }
+
     /// <summary>所有启用的工位并行执行 DV/PV 流程，全部结束后返回各工位的记录。</summary>
-    public async Task<IReadOnlyList<RunRecord>> RunDvAsync(ProductProfile profile, TestProject project,
-        IReadOnlyList<TestItemDefinition> items, CancellationToken cancellationToken = default, TestCycle? cycle = null)
+    public Task<IReadOnlyList<RunRecord>> RunDvAsync(ProductProfile profile, TestProject project,
+        IReadOnlyList<TestItemDefinition> items, CancellationToken cancellationToken = default, TestCycle? cycle = null,
+        Action? onStationsStarting = null) =>
+        RunDvCoreAsync(profile, project, items, cancellationToken, cycle, onStationsStarting);
+
+    private async Task<IReadOnlyList<RunRecord>> RunDvCoreAsync(ProductProfile profile, TestProject project,
+        IReadOnlyList<TestItemDefinition> items, CancellationToken cancellationToken, TestCycle? cycle,
+        Action? onStationsStarting, DvBatch? batch = null)
     {
         if (items.Count == 0) return [];
         cancellationToken.ThrowIfCancellationRequested();
-        BeginOperation();
+        if (batch is null) BeginOperation();
         try
         {
             ThrowIfDebugLeaseBlocksRun();
             if (!project.UseSimulation)
                 Cmw100Step.ValidateHardwareRun(_stations.Count(station => station.Config.Enabled), items, project.Uts);
-            await PrepareCoreAsync(profile, project).ConfigureAwait(false);
+            if (batch?.Participants is null)
+                await PrepareCoreAsync(profile, project).ConfigureAwait(false);
             cancellationToken.ThrowIfCancellationRequested();
-            var enabled = _stations.Where(s => s.Config.Enabled).ToList();
-            if (enabled.Count == 0) throw new TestSetupException("Enable at least one station");
+            var enabled = batch?.Participants ?? _stations.Where(s => s.Config.Enabled).ToArray();
+            if (enabled.Length == 0) throw new TestSetupException("Enable at least one station");
             if (!project.UseSimulation)
             {
                 if (UsesGlobalEcuConnection(items))
@@ -197,7 +250,7 @@ public sealed class StationManager : IAsyncDisposable
             }
 
             // 仿真：未启用的工位视为没有接 DUT
-            if (_simBench is not null)
+            if (_simBench is not null && batch?.Participants is null)
             {
                 foreach (var s in _stations.Where(s => !s.Config.Enabled)) s.Hub.SimEcu?.SetPower(false);
                 _simBench.SetUnits(enabled.Select(s => s.Hub.SimEcu!));
@@ -206,17 +259,23 @@ public sealed class StationManager : IAsyncDisposable
             lock (_runCtsSync) _runCts = runCts;
             var runToken = runCts.Token;
 
+            var previousPowerCycles = Bench.PowerCycleCount;
+            var previousSweeps = Bench.SweepCount;
             Bench.BeginRun(enabled.Select(s => s.Index), runToken);
+            if (batch is not null)
+                batch.Participants = enabled;
             Log?.Invoke(-1, new LogEntry(DateTime.Now, "", "INFO",
-                $"===== DV/PV parallel run: {enabled.Count} stations ({string.Join(", ", enabled.Select(s => s.Config.Name))}), shared supply {(Bench.HasPowerSupply ? "configured" : "unconfigured")} ====="));
+                $"===== DV/PV parallel run: {enabled.Length} stations ({string.Join(", ", enabled.Select(s => s.Config.Name))}), shared supply {(Bench.HasPowerSupply ? "configured" : "unconfigured")} ====="));
 
+            // 配置校验和台架准备都完成后，调用方才对本批次的电源收尾负责。
+            onStationsStarting?.Invoke();
             var tasks = enabled.Select(s => Task.Run(async () =>
             {
                 try
                 {
                     // 每个工位用自己的测试项副本，避免并行时互相影响
                     var own = items.Select(i => i.Clone()).ToList();
-                    return await ExecuteAsync(s, profile, project, own, RunMode.DvPvAuto, runToken, cycle).ConfigureAwait(false);
+                    return await ExecuteAsync(s, profile, project, own, RunMode.DvPvAuto, runToken, cycle, keepDiagnosticAndCan: batch is not null).ConfigureAwait(false);
                 }
                 finally
                 {
@@ -283,12 +342,12 @@ public sealed class StationManager : IAsyncDisposable
             }
             var pass = completedRuns.Count(r => r.Overall == "PASS");
             Log?.Invoke(-1, new LogEntry(DateTime.Now, "", pass == completedRuns.Length ? "PASS" : "FAIL",
-                $"===== Parallel run finished: {pass} / {completedRuns.Length} stations passed, {Bench.PowerCycleCount} shared supply power-ons, {Bench.SweepCount} current sweeps ====="));
+                $"===== Parallel run finished: {pass} / {completedRuns.Length} stations passed, {Bench.PowerCycleCount - previousPowerCycles} shared supply power-ons, {Bench.SweepCount - previousSweeps} current sweeps ====="));
             return completedRuns;
         }
         finally
         {
-            Volatile.Write(ref _busy, 0);
+            if (batch is null) Volatile.Write(ref _busy, 0);
         }
     }
 
@@ -370,8 +429,10 @@ public sealed class StationManager : IAsyncDisposable
     }
 
     private static bool UsesSharedCurrentCollector(IReadOnlyList<TestItemDefinition> items, ProductProfile profile) =>
-        profile.Currents.Count > 0 &&
-        items.Any(item => string.Equals(item.Executor, "instrument.current", StringComparison.OrdinalIgnoreCase));
+        items.Any(item =>
+            string.Equals(item.Executor, DvSupplySnapshotExecutor.ExecutorKey, StringComparison.OrdinalIgnoreCase) ||
+            (profile.Currents.Count > 0 &&
+             string.Equals(item.Executor, "instrument.current", StringComparison.OrdinalIgnoreCase)));
 
     private static bool UsesGlobalEcuConnection(IReadOnlyList<TestItemDefinition> items) =>
         items.Any(item =>
@@ -575,9 +636,9 @@ public sealed class StationManager : IAsyncDisposable
     }
 
     private async Task<RunRecord> ExecuteAsync(StationRuntime station, ProductProfile profile, TestProject project,
-        IReadOnlyList<TestItemDefinition> items, RunMode mode, CancellationToken ct, TestCycle? cycle = null)
+        IReadOnlyList<TestItemDefinition> items, RunMode mode, CancellationToken ct, TestCycle? cycle = null, bool keepDiagnosticAndCan = false)
     {
-        var run = await station.Engine.RunAsync(profile, project, items, mode, station.Config, ct, cycle).ConfigureAwait(false);
+        var run = await station.Engine.RunCoreAsync(profile, project, items, mode, station.Config, ct, cycle, keepDiagnosticAndCan).ConfigureAwait(false);
         station.LastRun = run;
         return run;
     }

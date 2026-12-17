@@ -113,6 +113,40 @@ public sealed class CycleAndBenchSafetyTests : IDisposable
     };
 
     [Fact]
+    public async Task Inline_initial_runs_once_per_station_across_work_passes_and_rounds()
+    {
+        var path = CreateCycleWorkbook("inline-initial.xlsx", dwellMinutes: 0.01);
+        var profile = ProfileFactory.CreateDvWorkbook();
+        var project = new TestProject { ProductId = profile.Id, TestKind = TestKind.DV, UseSimulation = true };
+        var script = new TestScript { Name = "Seq", ProductId = profile.Id, TestKind = TestKind.DV };
+        var init = MakeWaitItem("Init", 0.001);
+        var disabled = MakeWaitItem("NotSelected", 0.001);
+        init.Group = disabled.Group = "Initial";
+        var sequence = CycleSequences.Build(script, [init, disabled, MakeWaitItem("Repeat", 0.001)],
+            "", "", selected: item => item.Id != disabled.Id);
+        Assert.Equal(["Init"], sequence.Executable(CycleStage.Prepare).Select(i => i.Id));
+        Assert.Equal(["Repeat"], sequence.Executable(CycleStage.Work).Select(i => i.Id));
+
+        await using var a = new DeviceHub { Station = new StationConfig { Index = 0, Name = "Station 1" } };
+        await using var b = new DeviceHub { Station = new StationConfig { Index = 3, Name = "Station 4" } };
+        await a.StartSimulationAsync(profile, ownBench: false, unitIndex: 0);
+        await b.StartSimulationAsync(profile, ownBench: false, unitIndex: 3);
+        var runner = new CycleRunner(profile, project, new RecordingPowerSupply(), new SimulatedRelayBoard());
+        var summary = await runner.RunAsync(PowerCycleLoader.Load(path), sequence,
+            [new CycleStation(0, "DUT1", a), new CycleStation(3, "DUT4", b)],
+            new CycleOptions { Rounds = 2, DefaultIntervalSec = 0, SettleMs = 0, CyclePath = path,
+                SequencePath = "seq.xlsx", LogRoot = Path.Combine(_tempDir, "TestLog") });
+        Assert.Equal(2, summary.RoundsCompleted);
+        Assert.Equal(2, summary.StationRuns.Count);
+        Assert.All(summary.StationRuns, run =>
+        {
+            Assert.Equal("Init", run.Results.First().ItemId);
+            Assert.True(run.Results.Count > 3);
+            Assert.All(run.Results.Skip(1), r => Assert.Equal("Repeat", r.ItemId));
+        });
+    }
+
+    [Fact]
     public async Task CycleRunner_end_state_does_not_short_circuit_on_relay_failure_and_records_error()
     {
         var cyclePath = CreateCycleWorkbook("endstate.xlsx", includeVbat34: false, dwellMinutes: 0.0002);

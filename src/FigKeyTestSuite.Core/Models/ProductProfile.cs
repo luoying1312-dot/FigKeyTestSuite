@@ -322,6 +322,7 @@ public sealed class TestProject
     [JsonConverter(typeof(JsonStringEnumConverter))] public FailPolicy EePolicy { get; set; } = FailPolicy.Skip;
     [JsonConverter(typeof(JsonStringEnumConverter))] public FailPolicy PtPolicy { get; set; } = FailPolicy.Skip;
     public string ReportDirectory { get; set; } = "";
+    public bool ExportStationReports { get; set; }
     public bool ReportPdf { get; set; } = true;
     public bool ReportExcel { get; set; } = true;
     public string SdkVersion { get; set; } = "";
@@ -388,6 +389,7 @@ public static class ConfigStore
                     ?? throw new InvalidDataException($"Invalid product profile: {file}");
             if (string.IsNullOrWhiteSpace(p.Id)) throw new InvalidDataException($"Product profile is missing its id: {file}");
             ProfileFactory.MigrateLegacyNames(p);
+            ProfileFactory.AddMissingOptionalDvItems(p);
             // 旧 ID 迁移后可能与新文件重复：同一产品只保留一份
             if (list.Any(existing => existing.Id.Equals(p.Id, StringComparison.OrdinalIgnoreCase))) continue;
             list.Add(p);
@@ -421,9 +423,60 @@ public static class ConfigStore
         var project = JsonSerializer.Deserialize<TestProject>(File.ReadAllText(file), JsonOptions)
                       ?? throw new InvalidDataException($"Invalid project file: {file}");
         project.ProductId = ProfileFactory.NormalizeProductId(project.ProductId);   // 旧工程里的旧产品 ID
+        // 脚本路径可写成相对工程文件所在目录的路径：工程与台架脚本一起打包，换电脑、换安装目录都能找到
+        var dir = Path.GetDirectoryName(Path.GetFullPath(file)) ?? "";
+        project.ScriptPath = ResolveProjectRelative(project.ScriptPath, dir);
+        project.CycleScriptPath = ResolveProjectRelative(project.CycleScriptPath, dir);
         return project;
     }
 
-    public static void SaveProject(TestProject project, string file) =>
-        WriteAllTextAtomic(file, JsonSerializer.Serialize(project, JsonOptions));
+    private static string ResolveProjectRelative(string? path, string projectDir)
+    {
+        if (string.IsNullOrWhiteSpace(path) || Path.IsPathFullyQualified(path)) return path ?? "";
+        try { return Path.GetFullPath(Path.Combine(projectDir, path)); }
+        catch (Exception e) when (e is ArgumentException or NotSupportedException or PathTooLongException) { return path; }
+    }
+
+    /// <summary>位于工程文件目录（含子目录）内的脚本保存为相对路径，其余保持原样。</summary>
+    private static string MakeProjectRelative(string? path, string projectDir)
+    {
+        if (string.IsNullOrWhiteSpace(path) || !Path.IsPathFullyQualified(path)) return path ?? "";
+        var relative = Path.GetRelativePath(projectDir, path);
+        return relative.StartsWith("..", StringComparison.Ordinal) || Path.IsPathFullyQualified(relative) ? path : relative;
+    }
+
+    /// <summary>
+    /// 保存工程文件。目标文件带只读属性时抛出 <see cref="ReadOnlyFileException"/>，
+    /// 便于界面区分“只读文件”和“目录无写入权限”，给出准确提示。
+    /// </summary>
+    public static void SaveProject(TestProject project, string file)
+    {
+        var fullPath = Path.GetFullPath(file);
+        if (File.Exists(fullPath) && File.GetAttributes(fullPath).HasFlag(FileAttributes.ReadOnly))
+            throw new ReadOnlyFileException(fullPath);
+        var dir = Path.GetDirectoryName(fullPath) ?? "";
+        var scriptPath = project.ScriptPath;
+        var cyclePath = project.CycleScriptPath;
+        try
+        {
+            project.ScriptPath = MakeProjectRelative(scriptPath, dir);
+            project.CycleScriptPath = MakeProjectRelative(cyclePath, dir);
+            WriteAllTextAtomic(fullPath, JsonSerializer.Serialize(project, JsonOptions));
+        }
+        finally
+        {
+            // 内存中的工程仍用绝对路径
+            project.ScriptPath = scriptPath;
+            project.CycleScriptPath = cyclePath;
+        }
+    }
+}
+
+/// <summary>目标文件带只读属性，无法覆盖。</summary>
+public sealed class ReadOnlyFileException : UnauthorizedAccessException
+{
+    public ReadOnlyFileException(string path)
+        : base($"The file is read-only: {path}") => FilePath = path;
+
+    public string FilePath { get; }
 }

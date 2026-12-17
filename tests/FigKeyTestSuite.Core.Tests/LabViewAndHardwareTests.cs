@@ -84,7 +84,9 @@ public sealed class LabViewAndHardwareTests : IAsyncLifetime
             ("Wait_500", "", 0.5),
             ("Wait", "Delay:250 ms", 0.25),
             ("Wait", "Wait_2s", 2),
-            ("Wait", "0.1", 0.1),
+            // 裸数字与 LabVIEW 一致按毫秒（8678 LOOP 脚本 RF_TX_FAST 第 30 行 Type=Wait、Step Name=500）
+            ("Wait", "500", 0.5),
+            ("Wait", "100 s", 100),
         };
         for (var i = 0; i < waits.Length; i++)
         {
@@ -185,6 +187,8 @@ public sealed class LabViewAndHardwareTests : IAsyncLifetime
     [InlineData("8676CamSettingJ5_CH2[4_1_1920_1080_30]", 4, 2, "1B000000510202800738041E58002C009400010400050024000167")]
     [InlineData("8676CamSettingJ6_CH1[5_0_1920_1080_30]", 5, 1, "1B000000510201800738041E58002C009400010400050024000168")]
     [InlineData("8676CamSettingJ6_CH2[5_1_1920_1080_30]", 5, 2, "1B000000510202800738041E58002C009400010400050024000167")]
+    [InlineData("8678CamSettingJ5_CH1[4_0_1920_1080_60]", 4, 1, "1B000000510201800738043C58002C00940001040005002400014A")]
+    [InlineData("8678CamSettingJ5_CH2[4_1_1920_2160_30]", 4, 2, "1B000000510202800770081E58002C00940001040005002400012B")]
     public void Legacy_camera_para_matches_the_captured_timing_frame(string command, int board, int channel, string frame)
     {
         var timing = LegacyCameraTiming.Parse(command);
@@ -196,7 +200,7 @@ public sealed class LabViewAndHardwareTests : IAsyncLifetime
     [Theory]
     [InlineData("8676CamSettingJ5_CH1[5_0_1920_1080_30]")]
     [InlineData("8676CamSettingJ6_CH2[5_0_1920_1080_30]")]
-    [InlineData("8676CamSettingJ5_CH1[4_0_1920_1080_60]")]
+    [InlineData("8678CamSettingJ5_CH1[4_0_1280_720_25]")]
     public void Legacy_camera_para_rejects_unverified_board_channel_or_timing(string command) =>
         Assert.Throws<FormatException>(() => LegacyCameraTiming.Parse(command));
 
@@ -795,8 +799,8 @@ public sealed class LabViewAndHardwareTests : IAsyncLifetime
     public async Task Sgm8397_workbooks_run_supported_simulation_and_report_missing_bench_data()
     {
         var root = FindRepoRoot();
-        var preDv2Path = Path.Combine(root, "src", "FigKeyTestSuite.App", "scripts", "Test Sequence", "SGM8397-PreDV2-SequenceV3.5-Unstress.xlsx");
-        var dvStressPath = Path.Combine(root, "src", "FigKeyTestSuite.App", "scripts", "Test Sequence", "SGM8397-Official-DV_SequenceV1.0-stress.xlsx");
+        var preDv2Path = Path.Combine(root, "samples", "Test Sequence", "SGM8397-PreDV2-SequenceV3.5-Unstress.xlsx");
+        var dvStressPath = Path.Combine(root, "samples", "Test Sequence", "SGM8397-Official-DV_SequenceV1.0-stress.xlsx");
         Assert.True(File.Exists(preDv2Path), $"Missing workbook: {preDv2Path}");
         Assert.True(File.Exists(dvStressPath), $"Missing workbook: {dvStressPath}");
 

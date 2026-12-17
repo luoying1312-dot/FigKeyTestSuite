@@ -196,6 +196,8 @@ public sealed class ScriptCanBus : IDisposable
         internal bool Offer(CanFrame frame) =>
             !_tcs.Task.IsCompleted && _match(frame) && _tcs.TrySetResult(frame);
 
+        internal CanFrame? Received => _tcs.Task.IsCompletedSuccessfully ? _tcs.Task.Result : null;
+
         /// <summary>超时返回 null。</summary>
         public async Task<CanFrame?> WaitAsync(int timeoutMs, CancellationToken ct)
         {

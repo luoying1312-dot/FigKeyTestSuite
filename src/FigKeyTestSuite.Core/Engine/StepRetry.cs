@@ -13,7 +13,7 @@ internal static class StepRetry
     public static int Attempts(TestItemDefinition item)
     {
         var count = item.Params.GetInt("retry_count", 1);
-        if (count <= 1) return 1;
+        if (count <= 1 || SharedBenchCoordinator.IsSharedPowerStep(item)) return 1;
         if (item.Executor == ScriptFormat.UdsExecutor || item.Executor == ScriptFormat.UnavailableExecutor) return 1;
         if (item.Executor == ScriptFormat.LabViewExecutor)
         {

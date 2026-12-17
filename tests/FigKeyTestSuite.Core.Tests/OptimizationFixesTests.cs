@@ -430,6 +430,32 @@ public sealed class OptimizationFixesTests : IAsyncLifetime
     }
 
     [Fact]
+    public void CycleSummary_uses_each_station_result_and_preserves_shared_errors()
+    {
+        var summary = new CycleSummary
+        {
+            PassSteps = 4, FailSteps = 1, IncompletePhases = 1,
+            Stations = [
+                new(0, 1, 1, 0, 0),
+                new(2, 2, 0, 1, 0),
+                new(4, 1, 0, 0, 0) { IncompletePhases = 1 },
+                new(5, 0, 0, 1, 0)]
+        };
+        Assert.Equal("FAIL", summary.Overall);
+        Assert.Equal("FAIL", summary.StationVerdict(0));
+        Assert.Equal("PASS", summary.StationVerdict(2));
+        Assert.Equal("PARTIAL", summary.StationVerdict(4));
+        Assert.Equal("WARN", summary.StationVerdict(5));
+        Assert.Equal("N/A", summary.StationVerdict(1));
+        summary.NotExecutedSteps = 1;
+        Assert.Equal("PARTIAL", summary.StationVerdict(2));
+        summary.Aborted = true;
+        Assert.Equal("ABORT", summary.StationVerdict(2));
+        summary.Error = "Shared error";
+        Assert.Equal("ERROR", summary.StationVerdict(2));
+    }
+
+    [Fact]
     public void CycleSummary_counts_warn_and_skip_without_corrupting_fail_or_pass()
     {
         var passWithWarn = new CycleSummary { PassSteps = 2, WarnSteps = 1, SkipSteps = 1, FailSteps = 0, NotExecutedSteps = 0 };
@@ -1000,8 +1026,8 @@ public sealed class OptimizationFixesTests : IAsyncLifetime
         };
         var bench = BenchConfig.CreateTemplate();
         var repoRoot = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", ".."));
-        var seqDir = Path.Combine(repoRoot, "src", "FigKeyTestSuite.App", "scripts", "Test Sequence");
-        var pwrDir = Path.Combine(repoRoot, "src", "FigKeyTestSuite.App", "scripts", "Test Power");
+        var seqDir = Path.Combine(repoRoot, "samples", "Test Sequence");
+        var pwrDir = Path.Combine(repoRoot, "samples", "Test Power");
         var tempDir = Path.Combine(Path.GetTempPath(), "figkey_seqswitch_" + Guid.NewGuid().ToString("N")[..8]);
         Directory.CreateDirectory(tempDir);
         try
@@ -1043,9 +1069,9 @@ public sealed class OptimizationFixesTests : IAsyncLifetime
     public async Task Dv_DebugTemplate_AutoTest_loads_cleanly_and_passes_simulation_cycle()
     {
         var repoRoot = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", ".."));
-        var seqDir = Path.Combine(repoRoot, "src", "FigKeyTestSuite.App", "scripts", "Test Sequence");
-        var pwrDir = Path.Combine(repoRoot, "src", "FigKeyTestSuite.App", "scripts", "Test Power");
-        var benchPath = Path.Combine(repoRoot, "src", "FigKeyTestSuite.App", "bench", "Bench.json");
+        var seqDir = Path.Combine(repoRoot, "samples", "Test Sequence");
+        var pwrDir = Path.Combine(repoRoot, "samples", "Test Power");
+        var benchPath = Path.Combine(repoRoot, "samples", "Bench", "Bench.template.json");
         var autoSeqPath = Path.Combine(seqDir, "DV-DebugTemplate-AutoTest.xlsx");
         var debugTemplatePath = Path.Combine(seqDir, "debug (3).xlsx");
         var powerPath = Path.Combine(pwrDir, "5P-8397.xlsx");

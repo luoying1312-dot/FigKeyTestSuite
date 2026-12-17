@@ -199,6 +199,35 @@ public sealed class BenchConfig
 
     [JsonIgnore] public bool HasLegacyDcan => Stations.Any(station => station?.LegacyDcan is { IsUsable: true });
 
+    /// <summary>
+    /// 模拟测试专用：把未配置或未核验的 UDS 节点、各工位 DCAN(U) 路由补成仿真参数，
+    /// 让脚本里的诊断步骤都能交给仿真 ECU 执行。已核验的实机参数保持不变。
+    /// 只修改内存中的对象，调用方不得把它写回台架配置文件。
+    /// </summary>
+    public void PrepareForSimulation(int stationCount = 6)
+    {
+        foreach (var node in UdsNodes.Values)
+            FillSimulatedNode(node);
+        while (Stations.Count < stationCount) Stations.Add(new StationBenchConfig());
+        for (var i = 0; i < Stations.Count; i++)
+        {
+            Stations[i] ??= new StationBenchConfig();
+            var dcan = Stations[i].LegacyDcan ??= new UdsNodeConfig { Description = "Simulated DCAN(U)" };
+            FillSimulatedNode(dcan);
+        }
+    }
+
+    private static void FillSimulatedNode(UdsNodeConfig node)
+    {
+        if (node.IsUsable) return;
+        if (node.CanChannel is < 1 or > 8) node.CanChannel = 1;
+        if (node.RequestId <= 0) node.RequestId = 0x7A0;
+        if (node.ResponseId <= 0) node.ResponseId = 0x7A8;
+        if (node.TxDataLength is not (8 or 12 or 16 or 20 or 24 or 32 or 48 or 64)) node.TxDataLength = 8;
+        if (node.CanType is not (null or 0 or 1 or 2) || node.CanType == 0 && node.TxDataLength != 8) node.CanType = null;
+        node.Confirmed = true;
+    }
+
     public StationBenchConfig? Station(int index) => index >= 0 && index < Stations.Count ? Stations[index] : null;
 
     /// <summary>
@@ -419,10 +448,12 @@ public sealed class CommandRelayBoard : IRelayBoard, IDisposable
     private readonly PowerBenchConfig _config;
     private readonly IScpiSession _client;
 
-    public CommandRelayBoard(PowerBenchConfig config)
+    public CommandRelayBoard(PowerBenchConfig config) : this(config, useResolvedAddress: false) { }
+
+    internal CommandRelayBoard(PowerBenchConfig config, bool useResolvedAddress)
     {
         _config = config;
-        _client = ScpiSessions.Create(config.RelayAddress);
+        _client = useResolvedAddress ? ScpiSessions.CreateResolved(config.RelayAddress) : ScpiSessions.Create(config.RelayAddress);
     }
 
     public Task SetAsync(string line, bool on, CancellationToken ct = default)
@@ -502,6 +533,8 @@ public sealed class SimulatedRelayBoard : IRelayBoard
     {
         lock (_sync)
         {
+            if (!on && string.Equals(line, "ALL", StringComparison.OrdinalIgnoreCase))
+                foreach (var key in State.Keys.ToArray()) State[key] = false;
             State[line] = on;
             if (History.Count >= MaxHistory)
                 History.RemoveRange(0, History.Count - MaxHistory + 1);

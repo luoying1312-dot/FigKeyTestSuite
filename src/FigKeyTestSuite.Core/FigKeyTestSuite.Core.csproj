@@ -5,6 +5,7 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
     <RootNamespace>FigKeyTestSuite.Core</RootNamespace>
+    <Version>1.2.25</Version>
   </PropertyGroup>
 
   <ItemGroup>

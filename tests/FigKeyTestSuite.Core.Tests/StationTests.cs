@@ -99,6 +99,69 @@ public sealed class StationTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task Dv_batch_keeps_the_unlocked_session_until_the_last_round_finishes()
+    {
+        await PrepareFastAsync();
+        var setup = new[] { _profile.FindItem("DV-BOOT-01")!, _profile.FindItem("DV-BOOT-02")! };
+        var protectedTest = _profile.FindItem("DV-DTC-04")!;
+        var batchId = Guid.NewGuid();
+        var summaries = new List<string>();
+        _manager.Log += (station, entry) =>
+        {
+            if (station == -1 && entry.Message.Contains("Parallel run finished", StringComparison.Ordinal))
+                summaries.Add(entry.Message);
+        };
+
+        await using (var batch = _manager.BeginDvBatch())
+        {
+            var first = await batch.RunRoundAsync(_profile, _project, [.. setup, protectedTest],
+                CancellationToken.None, new TestCycle(batchId, 1, 2));
+            Assert.Equal(6, first.Count);
+            Assert.All(first, run => Assert.Equal("PASS", run.Overall));
+            Assert.All(_manager.Stations, station => Assert.True(station.Hub.Uds!.TesterPresentRunning));
+            Assert.Equal(1, _manager.Bench.PowerCycleCount);
+
+            var second = await batch.RunRoundAsync(_profile, _project, [protectedTest],
+                CancellationToken.None, new TestCycle(batchId, 2, 2));
+            Assert.Equal(6, second.Count);
+            Assert.All(second, run =>
+            {
+                Assert.Equal("PASS", run.Overall);
+                Assert.Equal(protectedTest.Id, Assert.Single(run.Results).ItemId);
+            });
+            Assert.Equal(1, _manager.Bench.PowerCycleCount);
+        }
+
+        Assert.False(_manager.IsRunning);
+        Assert.Collection(summaries,
+            first => Assert.Contains("1 shared supply power-ons", first),
+            second => Assert.Contains("0 shared supply power-ons", second));
+        Assert.All(_manager.Stations, station =>
+        {
+            Assert.Equal((byte)0x01, station.Hub.Uds!.CurrentSession);
+            Assert.False(station.Hub.Uds.TesterPresentRunning);
+        });
+    }
+
+    [Fact]
+    public async Task Invalid_dv_configuration_does_not_start_the_stations()
+    {
+        _project.UseSimulation = false;
+        _project.Instruments.Enabled = false;
+        _project.Tooling.CurrentTool = ToolingConfig.ScpiMeter;
+        foreach (var station in _project.Stations)
+            station.EcuIp = "192.0.2.10";
+
+        var started = false;
+        var error = await Assert.ThrowsAsync<TestSetupException>(() =>
+            _manager.RunDvAsync(_profile, _project, DvItems(), onStationsStarting: () => started = true));
+
+        Assert.Contains("use the same DUT address", error.Message);
+        Assert.False(started);
+        Assert.False(_manager.IsRunning);
+    }
+
+    [Fact]
     public async Task Disabled_stations_are_skipped()
     {
         _project.Stations[1].Enabled = false;

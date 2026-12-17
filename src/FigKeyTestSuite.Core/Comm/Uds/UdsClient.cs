@@ -284,6 +284,8 @@ public sealed class UdsClient : IAsyncDisposable
     public async Task<List<DtcRecord>> ReadDtcByStatusMaskAsync(byte mask, CancellationToken ct = default, IList<RawExchange>? trace = null)
     {
         var resp = await RequestAsync(new byte[] { 0x19, 0x02, mask }, ct, trace).ConfigureAwait(false);
+        if (resp.Length < 3 || (resp.Length - 3) % 4 != 0)
+            throw new InvalidDataException($"Invalid 59 02 response length ({resp.Length} bytes). Expected a status availability mask followed by four-byte DTC records.");
         var list = new List<DtcRecord>();
         for (var i = 3; i + 3 < resp.Length; i += 4)
             list.Add(new DtcRecord((resp[i] << 16) | (resp[i + 1] << 8) | resp[i + 2], resp[i + 3]));

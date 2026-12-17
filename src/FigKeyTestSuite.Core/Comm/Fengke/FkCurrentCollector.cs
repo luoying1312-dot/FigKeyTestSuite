@@ -5,7 +5,10 @@ using FigKeyTestSuite.Core.Comm.Instruments;
 namespace FigKeyTestSuite.Core.Comm.Fengke;
 
 /// <summary>一次采集的结果：各路电流（mA）与电压（V），无效通道为 NaN。</summary>
-public sealed record CollectorSnapshot(IReadOnlyList<double> CurrentsmA, IReadOnlyList<double> VoltagesV, int Frames);
+public sealed record CollectorSnapshot(IReadOnlyList<double> CurrentsmA, IReadOnlyList<double> VoltagesV, int Frames)
+{
+    public IReadOnlyList<double> PeakCurrentsmA { get; init; } = Array.Empty<double>();
+}
 
 /// <summary>
 /// 丰柯静态电流采集模块。模块挂在丰柯 CAN 卡（FKVCI）的 CAN-FD 总线上，周期上报：
@@ -167,16 +170,20 @@ public sealed class FkCurrentCollector : IChannelCurrentMeter, IDisposable
 
         var currents = new double[ChannelCount];
         var voltages = new double[ChannelCount];
+        var peaks = new double[ChannelCount];
         for (var module = 0; module < ModuleCount; module++)
         {
             var decoded = frames.Where(f => f.Id == BaseCanId + module).Select(f => Decode(f.Data)).ToList();
             for (var ch = 0; ch < ChannelsPerModule; ch++)
             {
-                currents[module * ChannelsPerModule + ch] = Average(decoded.Select(d => d.CurrentsmA[ch]));
-                voltages[module * ChannelsPerModule + ch] = Average(decoded.Select(d => d.VoltagesV[ch]));
+                var index = module * ChannelsPerModule + ch;
+                var validCurrents = decoded.Select(d => d.CurrentsmA[ch]).Where(double.IsFinite).ToArray();
+                currents[index] = Average(validCurrents);
+                peaks[index] = validCurrents.Length == 0 ? double.NaN : validCurrents.Max();
+                voltages[index] = Average(decoded.Select(d => d.VoltagesV[ch]));
             }
         }
-        return new CollectorSnapshot(currents, voltages, frames.Count);
+        return new CollectorSnapshot(currents, voltages, frames.Count) { PeakCurrentsmA = peaks };
     }
 
     private static double Average(IEnumerable<double> values)

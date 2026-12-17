@@ -81,7 +81,8 @@ public sealed class ScriptCanExecutor : ITestExecutor
         {
             var dmc = ctx.Hub.Bench?.Station(ctx.StationIndex)?.DmcManual;
             if (dmc is null || !dmc.CanRelays.TryGetValue(requiredRelay, out var mapping) ||
-                mapping.Bus != channel || !dmc.OperateCanRelay(requiredRelay, null, ct))
+                mapping.Bus != channel ||
+                (!dmc.HasRecentCanRelay(requiredRelay, channel) && !dmc.OperateCanRelay(requiredRelay, null, ct)))
                 throw new TestSetupException($"{requiredRelay} relay is not selected on CANFD{channel}. Run {requiredRelay}-T before sending.");
         }
 
@@ -139,7 +140,24 @@ public sealed class ScriptCanExecutor : ITestExecutor
             bus.Inject(channel, new CanFrame(respond.Id, simulated, respond.Id > 0x7FF, fd, fd));
         }
 
-        var response = await listener!.WaitAsync(timeout, ct).ConfigureAwait(false);
+        CanFrame? response;
+        if (forwarded && !ctx.Simulated)
+        {
+            // 一次转发的所有补发共用首帧起算的截止时间。等待间隔中收到迟到帧就直接结束。
+            response = await WaitForForwardedResponseAsync(listener!, timeout, sw, retry =>
+            {
+                result.Raw.Add(new RawExchange
+                {
+                    Channel = canRoute, Request = sent, ElapsedMs = sw.Elapsed.TotalMilliseconds,
+                    Response = $" (timeout, quick retry #{retry})",
+                });
+                bus.Send(txChannel, frame);
+            }, ct).ConfigureAwait(false);
+        }
+        else
+        {
+            response = await listener!.WaitAsync(timeout, ct).ConfigureAwait(false);
+        }
         var received = response is { } r ? new CanMessage(r.Id, r.Extended, r.Data).ToString() : "";
         result.Raw.Add(new RawExchange
         {
@@ -160,6 +178,28 @@ public sealed class ScriptCanExecutor : ITestExecutor
         }
         result.JudgeFromMeasurements(forwarded ? $"Forwarded request verified on main CANFD{channel}" :
             result.Measurements.Count > 2 ? "Response received and all checks passed" : "Received the expected response");
+    }
+
+    internal static async Task<CanFrame?> WaitForForwardedResponseAsync(ScriptCanBus.Listener listener, int timeoutMs,
+        System.Diagnostics.Stopwatch elapsed, Action<int> resend, CancellationToken ct)
+    {
+        // 预留最后一个响应窗口；短超时只等首帧，补发路径不再临时重切继电器。
+        int[] deadlines = [550, 850, timeoutMs];
+        for (var attempt = 0; attempt < deadlines.Length; attempt++)
+        {
+            var deadline = Math.Min(deadlines[attempt], timeoutMs);
+            var remaining = deadline - elapsed.ElapsedMilliseconds;
+            if (remaining > 0)
+            {
+                var frame = await listener.WaitAsync((int)remaining, ct).ConfigureAwait(false);
+                if (frame is not null) return frame;
+            }
+            if (deadline == timeoutMs || elapsed.ElapsedMilliseconds >= timeoutMs) break;
+            ct.ThrowIfCancellationRequested();
+            if (listener.Received is { } late) return late;
+            resend(attempt + 1);
+        }
+        return listener.Received;
     }
 }
 

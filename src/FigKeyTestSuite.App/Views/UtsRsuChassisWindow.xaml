@@ -1,0 +1,141 @@
+<Window x:Class="FigKeyTestSuite.App.Views.UtsRsuChassisWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:loc="clr-namespace:FigKeyTestSuite.App.Localization"
+        Title="{loc:Tr Rsu.Title}" Width="1320" Height="900" MinWidth="1040" MinHeight="700"
+        WindowStartupLocation="CenterOwner" Background="{StaticResource WindowBrush}"
+        FontFamily="Microsoft YaHei UI" FontSize="12" UseLayoutRounding="True">
+    <Window.Resources>
+        <Style x:Key="CompactButton" TargetType="Button" BasedOn="{StaticResource ToolButton}">
+            <Setter Property="Height" Value="28" />
+            <Setter Property="Padding" Value="10,0" />
+            <Setter Property="Margin" Value="0,0,6,0" />
+        </Style>
+    </Window.Resources>
+    <Grid Margin="12">
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="*" />
+            <RowDefinition Height="Auto" />
+        </Grid.RowDefinitions>
+
+        <!-- 标题与连接信息 -->
+        <Border Grid.Row="0" Style="{StaticResource Card}" Padding="12,8" Margin="0,0,0,8">
+            <DockPanel>
+                <Border x:Name="ModeChip" DockPanel.Dock="Right" CornerRadius="10" Padding="10,2" VerticalAlignment="Center"
+                        BorderThickness="1">
+                    <TextBlock x:Name="ModeText" FontWeight="SemiBold" />
+                </Border>
+                <TextBlock x:Name="ConnText" DockPanel.Dock="Right" Margin="0,0,10,0" VerticalAlignment="Center"
+                           Foreground="{StaticResource MutedBrush}" FontFamily="{StaticResource Ui.Font.Mono}" />
+                <TextBlock Text="{loc:Tr Rsu.Header}" Style="{StaticResource SectionTitle}" Margin="0" VerticalAlignment="Center" />
+            </DockPanel>
+        </Border>
+
+        <!-- 工具栏与写入状态 -->
+        <Border Grid.Row="1" Style="{StaticResource Card}" Padding="12,8" Margin="0,0,0,8">
+            <StackPanel>
+                <WrapPanel Orientation="Horizontal" VerticalAlignment="Center">
+                    <Button x:Name="ScanButton" Content="{loc:Tr Rsu.Scan}" Click="OnScanClick" Style="{StaticResource CompactButton}" />
+                    <CheckBox x:Name="AutoScanCheck" Content="{loc:Tr Rsu.AutoScan}" ToolTip="{loc:Tr Rsu.AutoScanTip}" IsChecked="True"
+                              VerticalAlignment="Center" Margin="4,0,12,0" />
+                    <Button x:Name="AddToConfigButton" Click="OnAddToConfigClick" Style="{StaticResource PrimaryButton}" Height="28"
+                            Padding="10,0" Margin="0,0,12,0" Visibility="Collapsed" ToolTip="{loc:Tr Rsu.AddCfg.Tip}" />
+                    <Button x:Name="RefreshButton" Content="{loc:Tr Rsu.Refresh}" Click="OnRefreshClick" Style="{StaticResource CompactButton}" />
+                    <Button x:Name="MatrixConfigButton" Content="{loc:Tr Rsu.Mx.Open}" Click="OnMatrixConfigClick" Style="{StaticResource CompactButton}"
+                            ToolTip="{loc:Tr Rsu.Mx.OpenTip}" />
+                    <CheckBox x:Name="UnlockCheck" Content="{loc:Tr Rsu.Unlock}" VerticalAlignment="Center" Margin="6,0,14,0"
+                              Click="OnUnlockClick" FontWeight="SemiBold" />
+                    <CheckBox x:Name="AutoPollCheck" Content="{loc:Tr Rsu.AutoPoll}" VerticalAlignment="Center" Margin="0,0,14,0" />
+                    <Button x:Name="ReleaseChassisButton" Content="{loc:Tr Rsu.ReleaseChassis}" Click="OnReleaseChassisClick"
+                            Style="{StaticResource DangerButton}" Height="28" Padding="10,0" Margin="0" />
+                </WrapPanel>
+                <Border x:Name="GateBanner" CornerRadius="6" Padding="10,4" BorderThickness="1" Margin="0,8,0,0">
+                    <TextBlock x:Name="GateText" TextWrapping="Wrap" VerticalAlignment="Center" />
+                </Border>
+            </StackPanel>
+        </Border>
+
+        <!-- 机箱 -->
+        <Border Grid.Row="2" CornerRadius="10" Padding="10" Margin="0,0,0,8" BorderBrush="#0F141A" BorderThickness="1">
+            <Border.Background>
+                <LinearGradientBrush StartPoint="0,0" EndPoint="0,1">
+                    <GradientStop Color="#36404C" Offset="0" />
+                    <GradientStop Color="#232A33" Offset="1" />
+                </LinearGradientBrush>
+            </Border.Background>
+            <Grid>
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="104" />
+                    <ColumnDefinition Width="*" />
+                </Grid.ColumnDefinitions>
+                <Border Grid.Column="0" CornerRadius="6" Margin="0,0,8,0" Background="#1A2028" BorderBrush="#4B5563" BorderThickness="1" Padding="8">
+                    <Grid>
+                        <StackPanel VerticalAlignment="Top">
+                            <TextBlock Text="FigKey" Foreground="#E5E7EB" FontWeight="Bold" FontSize="15" />
+                            <TextBlock Text="LXI RSU" Foreground="#9CA3AF" FontSize="11" Margin="0,2,0,0" />
+                            <TextBlock x:Name="ChassisSubnetText" Foreground="#9CA3AF" FontSize="10" Margin="0,10,0,0"
+                                       FontFamily="{StaticResource Ui.Font.Mono}" TextWrapping="Wrap" />
+                        </StackPanel>
+                        <StackPanel VerticalAlignment="Bottom">
+                            <StackPanel Orientation="Horizontal" Margin="0,0,0,6">
+                                <Ellipse x:Name="PowerLed" Width="10" Height="10" Margin="0,0,6,0" VerticalAlignment="Center" />
+                                <TextBlock Text="PWR" Foreground="#9CA3AF" FontSize="10" VerticalAlignment="Center" />
+                            </StackPanel>
+                            <StackPanel Orientation="Horizontal">
+                                <Ellipse x:Name="LinkLed" Width="10" Height="10" Margin="0,0,6,0" VerticalAlignment="Center" />
+                                <TextBlock Text="LAN" Foreground="#9CA3AF" FontSize="10" VerticalAlignment="Center" />
+                            </StackPanel>
+                        </StackPanel>
+                    </Grid>
+                </Border>
+                <ScrollViewer Grid.Column="1" HorizontalScrollBarVisibility="Auto" VerticalScrollBarVisibility="Disabled">
+                    <StackPanel x:Name="SlotPanel" Orientation="Horizontal" />
+                </ScrollViewer>
+            </Grid>
+        </Border>
+
+        <!-- 选中板卡的控制面板 -->
+        <Border Grid.Row="3" Style="{StaticResource Card}" Padding="12,10">
+            <Grid>
+                <Grid.RowDefinitions>
+                    <RowDefinition Height="Auto" />
+                    <RowDefinition Height="Auto" />
+                    <RowDefinition Height="*" />
+                </Grid.RowDefinitions>
+                <DockPanel Grid.Row="0">
+                    <StackPanel x:Name="DetailActions" DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center" />
+                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                        <Border x:Name="DetailStripe" Width="6" Height="34" CornerRadius="3" Margin="0,0,10,0" />
+                        <StackPanel VerticalAlignment="Center">
+                            <TextBlock x:Name="DetailTitle" FontSize="15" FontWeight="SemiBold" Foreground="{StaticResource TextBrush}" />
+                            <TextBlock x:Name="DetailSubtitle" Foreground="{StaticResource MutedBrush}" Margin="0,2,0,0" />
+                        </StackPanel>
+                    </StackPanel>
+                </DockPanel>
+                <TextBlock x:Name="DetailHint" Grid.Row="1" Margin="0,8,0,6" TextWrapping="Wrap"
+                           Foreground="{StaticResource Ui.Brush.TextTertiary}" />
+                <ScrollViewer x:Name="DetailScroll" Grid.Row="2" HorizontalScrollBarVisibility="Auto" VerticalScrollBarVisibility="Auto" />
+            </Grid>
+        </Border>
+
+        <!-- 状态栏 -->
+        <Grid Grid.Row="4" Margin="0,8,0,0">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="*" />
+                <ColumnDefinition Width="Auto" />
+            </Grid.ColumnDefinitions>
+            <Border Grid.Column="0" Style="{StaticResource Card}" Padding="10,5" Margin="0,0,10,0">
+                <StackPanel>
+                    <TextBlock x:Name="StatusText" TextTrimming="CharacterEllipsis" Foreground="{StaticResource TextBrush}" />
+                    <TextBlock x:Name="LastFrameText" TextTrimming="CharacterEllipsis" Margin="0,2,0,0"
+                               Foreground="{StaticResource MutedBrush}" FontFamily="{StaticResource Ui.Font.Mono}" FontSize="11" />
+                </StackPanel>
+            </Border>
+            <Button Grid.Column="1" Content="{loc:Tr Common.Exit}" IsCancel="True" Click="OnExitClick"
+                    Style="{StaticResource ToolButton}" MinWidth="88" Margin="0" VerticalAlignment="Center" />
+        </Grid>
+    </Grid>
+</Window>

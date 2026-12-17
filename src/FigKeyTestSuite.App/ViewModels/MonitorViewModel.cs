@@ -137,6 +137,9 @@ public partial class MonitorViewModel : ObservableObject
     }
 
     private DeviceHub _hub;
+    // 网卡对象按 Id 缓存，只在出现缓存里没有的网卡时重新枚举（最多 30 秒一次），原因见 LocalNetworkAddresses
+    private readonly Dictionary<string, NetworkInterface> _nicCache = new(StringComparer.OrdinalIgnoreCase);
+    private DateTime _nicCacheRefreshedUtc = DateTime.MinValue;
     private readonly DispatcherTimer _timer;
     private readonly TimeSpan _window = TimeSpan.FromMinutes(5);
     private readonly ChannelState[] _channels;
@@ -766,21 +769,16 @@ public partial class MonitorViewModel : ObservableObject
 
     private void SampleLocalEthernetThroughput(DateTime now)
     {
-        NetworkInterface[] nics;
-        try { nics = NetworkInterface.GetAllNetworkInterfaces(); }
+        IReadOnlyList<FigKeyTestSuite.Core.Comm.LocalUnicastAddress> addresses;
+        try { addresses = FigKeyTestSuite.Core.Comm.LocalNetworkAddresses.GetUnicastAddresses(AddressFamily.InterNetwork); }
         catch { return; }
 
         var nicByIp = new Dictionary<string, NetworkInterface>(StringComparer.OrdinalIgnoreCase);
-        foreach (var ni in nics)
+        foreach (var a in addresses)
         {
-            if (ni.OperationalStatus != OperationalStatus.Up || ni.NetworkInterfaceType == NetworkInterfaceType.Loopback) continue;
-            try
-            {
-                foreach (var ua in ni.GetIPProperties().UnicastAddresses)
-                    if (ua.Address.AddressFamily == AddressFamily.InterNetwork)
-                        nicByIp[ua.Address.ToString()] = ni;
-            }
-            catch { }
+            if (!a.IsUp || a.IsLoopback) continue;
+            if (ResolveCachedNic(a.AdapterId) is { } ni)
+                nicByIp[a.Address.ToString()] = ni;
         }
         if (nicByIp.Count == 0) return;
 
@@ -831,6 +829,19 @@ public partial class MonitorViewModel : ObservableObject
             ch.EthernetSeries[2].Add(now, nicTotal, _window);
             RefreshEthSummary(ch);
         }
+    }
+
+    private NetworkInterface? ResolveCachedNic(string adapterId)
+    {
+        if (_nicCache.TryGetValue(adapterId, out var ni)) return ni;
+        if (DateTime.UtcNow - _nicCacheRefreshedUtc < TimeSpan.FromSeconds(30)) return null;
+        _nicCacheRefreshedUtc = DateTime.UtcNow;
+        NetworkInterface[] all;
+        try { all = NetworkInterface.GetAllNetworkInterfaces(); }
+        catch { return null; }
+        _nicCache.Clear();
+        foreach (var n in all) _nicCache[n.Id] = n;
+        return _nicCache.GetValueOrDefault(adapterId);
     }
 
     private List<NetworkInterface> FindStationNics(int stationIndex, Dictionary<string, NetworkInterface> nicByIp)

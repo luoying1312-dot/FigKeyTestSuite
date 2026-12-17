@@ -21,6 +21,9 @@ public partial class UtsScreenDisplayWindow : Window
     private const int PreviewDecodeWidth = 640;
 
     private readonly Func<IReadOnlyList<TestItemDefinition>> _scriptItems;
+    private readonly Func<DateTime?>? _imageSince;
+    private readonly Func<int, bool>? _isStationEnabled;
+    private readonly Func<int>? _refreshSeconds;
     private readonly DispatcherTimer _timer = new() { Interval = TimeSpan.FromSeconds(2) };
     private readonly StationCell[] _cells = new StationCell[StationCount];
     private bool _refreshing;
@@ -37,20 +40,32 @@ public partial class UtsScreenDisplayWindow : Window
 
     public UtsScreenDisplayWindow() : this(() => []) { }
 
-    public UtsScreenDisplayWindow(Func<IReadOnlyList<TestItemDefinition>> scriptItems)
+    public UtsScreenDisplayWindow(
+        Func<IReadOnlyList<TestItemDefinition>> scriptItems,
+        Func<DateTime?>? imageSince = null,
+        Func<int, bool>? isStationEnabled = null,
+        Func<int>? refreshSeconds = null)
     {
         _scriptItems = scriptItems;
+        _imageSince = imageSince;
+        _isStationEnabled = isStationEnabled;
+        _refreshSeconds = refreshSeconds;
+        _timer.Interval = RefreshInterval();
         InitializeComponent();
         BuildCells();
         ReloadChannels();
         _timer.Tick += async (_, _) =>
         {
+            var interval = RefreshInterval();   // 「高级参数」改了刷新间隔，下一次就生效
+            if (_timer.Interval != interval) _timer.Interval = interval;
             if (ChannelCombo.Items.Count == 0) ReloadChannels();   // 打开时还没有图片：等测试生成后自动出现
             await RefreshImagesAsync(force: false);
         };
         _timer.Start();
         Closed += (_, _) => _timer.Stop();
     }
+
+    private TimeSpan RefreshInterval() => TimeSpan.FromSeconds(Math.Clamp(_refreshSeconds?.Invoke() ?? 2, 1, 60));
 
     private LvdsChannelInfo? SelectedChannel => ChannelCombo.SelectedItem as LvdsChannelInfo;
 
@@ -138,7 +153,12 @@ public partial class UtsScreenDisplayWindow : Window
                     ShowEmpty(cell, Loc.T("Screen.NoChannels"));
                     continue;
                 }
-                var latest = LvdsImageStore.Latest(i, channel.CardIndex, channel.Channel);
+                if (_isStationEnabled is not null && !_isStationEnabled(i))
+                {
+                    ShowEmpty(cell, Loc.T("Screen.NoImage"));
+                    continue;
+                }
+                var latest = LvdsImageStore.Latest(i, channel.CardIndex, channel.Channel, _imageSince?.Invoke());
                 if (latest is null)
                 {
                     ShowEmpty(cell, Loc.T("Screen.NoImage"));
@@ -154,13 +174,14 @@ public partial class UtsScreenDisplayWindow : Window
                 if (!ReferenceEquals(channel, SelectedChannel)) return;   // 加载期间切换了通道，丢弃
                 if (loaded is null) continue;   // 文件可能还在写入，下次再试，保留上一张
                 var (bitmap, width, height) = loaded.Value;
+                var res = $"{width} × {height}";
+                var timeText = latest.Time.Date == DateTime.Today ? $"{latest.Time:HH:mm:ss}" : $"{latest.Time:MM-dd HH:mm:ss}";
                 cell.Image.Source = bitmap;
                 cell.Placeholder.Text = "";
                 cell.ShownPath = latest.Path;
-                var res = $"{width} × {height}";
                 cell.Footer.Tag = res;
                 resolution ??= res;
-                cell.Footer.Text = $"{stateText} · {latest.Time:HH:mm:ss} · {res} · {Path.GetFileName(latest.Path)}";
+                cell.Footer.Text = $"{stateText} · {timeText} · {res} · {Path.GetFileName(latest.Path)}";
                 cell.Footer.Foreground = (Brush)FindResource(latest.IsError ? "FailBrush" : "PassBrush");
                 cell.Frame.BorderBrush = (Brush)FindResource(latest.IsError ? "FailBrush" : "BorderBrush");
             }

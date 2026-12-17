@@ -39,6 +39,7 @@ public sealed class SimulatedEcu
     private readonly List<(int Code, byte Status)> _dtcs = new();
     private DateTime _poweredAt = DateTime.MinValue;
     private bool _powered;
+    private volatile bool _wakeLineOn = true;
     private int _bootCounterReads;
 
     public ProductProfile Profile { get; }
@@ -64,7 +65,9 @@ public sealed class SimulatedEcu
     }
 
     public bool Powered => _powered;
-    public bool IsBooted => _powered && (DateTime.UtcNow - _poweredAt).TotalSeconds >= BootDelaySeconds;
+    public bool IsBooted => _powered && _wakeLineOn && (DateTime.UtcNow - _poweredAt).TotalSeconds >= BootDelaySeconds;
+
+    public void SetWakeLine(bool on) => _wakeLineOn = on;
 
     public void SetPower(bool on, bool bootImmediately = false)
     {

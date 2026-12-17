@@ -1579,6 +1579,43 @@ public sealed class RecheckFixTests
     }
 
     [Fact]
+    public void MemoryWatchdog_only_asks_the_ui_to_drop_rows_under_critical_pressure()
+    {
+        // Warning 级（例如 6 工位实机句柄数偏高）不能让界面丢掉当前一轮的记录
+        var warnTrims = 0;
+        using (var warn = new FigKeyTestSuite.Core.Diagnostics.MemoryWatchdog(
+            Path.GetTempPath(), onMemoryPressure: () => warnTrims++)
+        {
+            WarningPrivateMb = 0,
+            CriticalPrivateMb = double.MaxValue,
+            WarningFreeDiskGb = -1,
+            CriticalFreeDiskGb = -1,
+            MinCompactInterval = TimeSpan.Zero,
+        })
+        {
+            var (_, level) = warn.EvaluateOnce(allowCompaction: true);
+            Assert.Equal(FigKeyTestSuite.Core.Diagnostics.ResourceHealthLevel.Warning, level);
+            Assert.Equal(1, warn.CompactionCount);
+        }
+        Assert.Equal(0, warnTrims);
+
+        var critTrims = 0;
+        using (var crit = new FigKeyTestSuite.Core.Diagnostics.MemoryWatchdog(
+            Path.GetTempPath(), onMemoryPressure: () => critTrims++)
+        {
+            WarningPrivateMb = 0,
+            CriticalPrivateMb = 0,
+            WarningFreeDiskGb = -1,
+            CriticalFreeDiskGb = -1,
+            MinCompactInterval = TimeSpan.Zero,
+        })
+        {
+            crit.EvaluateOnce(allowCompaction: true);
+        }
+        Assert.Equal(1, critTrims);
+    }
+
+    [Fact]
     public async Task LxiRsuClient_tx_history_is_bounded_for_long_cycle_runs()
     {
         using var rsu = new FigKeyTestSuite.Core.Comm.Rsu.LxiRsuClient(simulated: true);
@@ -1601,6 +1638,20 @@ public sealed class RecheckFixTests
             adapter.Send(new FigKeyTestSuite.Core.Comm.Can.CanFrame(0x100, [0x01, 0x02], false, false, false));
         }
         Assert.Equal(before, FigKeyTestSuite.Core.Comm.Can.VirtualCanAdapter.ActiveBusCount);
+    }
+
+    [Fact]
+    public async Task Simulated_all_off_resets_each_relay_and_records_one_command()
+    {
+        var relay = new FigKeyTestSuite.Core.Bench.SimulatedRelayBoard();
+        await relay.SetAsync("VBAT1", true);
+        await relay.SetAsync("IG1", true);
+        await relay.SetAsync("all", false);
+
+        Assert.False(relay.State["VBAT1"]);
+        Assert.False(relay.State["IG1"]);
+        Assert.Equal(3, relay.History.Count);
+        Assert.False(relay.History[^1].On);
     }
 
     [Fact]

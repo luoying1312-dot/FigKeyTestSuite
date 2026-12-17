@@ -102,31 +102,9 @@ public sealed partial class ScriptLabViewExecutor
                 var lbl = string.IsNullOrEmpty(command) ? m.Value : command;
                 var resolvedUnit = unit.Length > 0 ? unit : (isQuiescent ? "mA" : "A");
                 var detail = isQuiescent ? $"S_Current raw={rawVoltage:0.####} V" : $"W_Current raw={rawVoltage:0.####} V";
+                // 只记判定用的电流一行（与 LabVIEW 一致）；原始电压只写进结果说明，不再额外记 S/W 原始值，也不再每次读电源，
+                // 休眠时连续采集静态电流不会被这些附带读数拖慢、刷屏
                 result.Measurements.Add(Measurement.Number(lbl, currentVal, resolvedUnit, min, max, format: isQuiescent ? "0.###" : "0.##"));
-                if (isQuiescent)
-                {
-                    result.Measurements.Add(Measurement.Number("S_Current_Raw", rawVoltage, "V", null, null, judge: false, format: "0.####"));
-                    var wIdx = Array.FindIndex(dcProfile.Aliases, a => a.Equals("W_Current", StringComparison.OrdinalIgnoreCase));
-                    if (wIdx >= 0 && wIdx < channels.Length)
-                        result.Measurements.Add(Measurement.Number("W_Current_Raw", LxiAiNativeClient.ComputeDc(channels[wIdx]), "V", null, null, judge: false, format: "0.####"));
-                    if (station.DmcManual is { } dmcDiag)
-                    {
-                        try
-                        {
-                            var pwr = await dmcDiag.ReadLivePowerAsync(null, ct).ConfigureAwait(false);
-                            // MEAS:CURR? 读的是整台电源的输出电流。电源接了多个工位时，它是这些工位的总电流，
-                            // 数值取决于读数那一刻其他工位的状态，不能当作本工位的电流。
-                            var sharing = SupplySharingCount(ctx.Hub.Bench, dmcDiag);
-                            detail += sharing > 1
-                                ? $", PSU={pwr.MeasuredVolts:0.##}V/{pwr.MeasuredAmps * 1000.0:0.#}mA (total of {sharing} stations on this supply)"
-                                : $", PSU={pwr.MeasuredVolts:0.##}V/{pwr.MeasuredAmps * 1000.0:0.#}mA";
-                            result.Measurements.Add(Measurement.Number("PSU_Voltage_Diag", pwr.MeasuredVolts, "V", null, null, judge: false, format: "0.###"));
-                            result.Measurements.Add(Measurement.Number(PsuCurrentDiagName(sharing), pwr.MeasuredAmps * 1000.0, "mA", null, null, judge: false, format: "0.#"));
-                        }
-                        catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
-                        catch { }
-                    }
-                }
                 result.JudgeFromMeasurements(detail);
                 return;
             }

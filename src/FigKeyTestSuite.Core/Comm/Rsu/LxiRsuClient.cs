@@ -13,6 +13,8 @@ namespace FigKeyTestSuite.Core.Comm.Rsu;
 /// </summary>
 public enum LxiCardType : byte
 {
+    /// <summary>48 通道 × 2 总线矩阵切换卡（FigKey RSU 步骤里的 0xC2，控制值 0=断开、1..2=BUS1..2）。</summary>
+    M48X2 = 0xC2,
     /// <summary>32 通道 × 4 总线矩阵切换卡（支持 BUS A~D 串接 200Ω 电阻控制）。</summary>
     M32X4 = 0xC3,
     /// <summary>24 通道 2A 负载切换卡（支持 LOAD1/LOAD2 与 PWR_NC/PWR_NO 组合）。</summary>
@@ -64,9 +66,17 @@ public readonly record struct LxiDiscoveredCard(
     string IpAddress);
 
 /// <summary>Configure.ini 矩阵切换点位（例如 <c>1C1</c> 表示 Bus 1、Channel 1）。</summary>
-public readonly record struct RsuMatrixPoint(string SignalName, int SlotIndex, byte Bus, byte Channel)
+/// <param name="Card">点位所在的矩阵卡（5U.ini 里的板卡名，如 M32X4-1、M48X2-1）；为空表示主矩阵卡 M32X4-1。</param>
+public readonly record struct RsuMatrixPoint(string SignalName, int SlotIndex, byte Bus, byte Channel, string? Card = null)
 {
-    public override string ToString() => $"{Bus}C{Channel}";
+    /// <summary>点位所在矩阵卡的板卡名（未指定时为主矩阵卡 M32X4-1）。</summary>
+    public string CardName => string.IsNullOrWhiteSpace(Card) ? RsuChassisLayout.PrimaryMatrixCardName : Card.Trim();
+
+    /// <summary>Configure.ini 写法：主矩阵卡写 <c>1C1</c>，其他卡写 <c>M32X4-2:1C1</c>。</summary>
+    public string PointText => $"{Bus}C{Channel}";
+
+    public override string ToString() =>
+        CardName.Equals(RsuChassisLayout.PrimaryMatrixCardName, StringComparison.OrdinalIgnoreCase) ? PointText : $"{CardName}:{PointText}";
 }
 
 /// <summary>
@@ -95,7 +105,34 @@ public sealed class LxiRsuClient : IDisposable
     private readonly Dictionary<string, bool> _namedRelays = new(StringComparer.OrdinalIgnoreCase);
     private readonly Queue<byte[]> _txHistory = new();
 
-    public bool Simulated { get; set; } = true;
+    private bool _simulated = true;
+
+    /// <summary>
+    /// 仿真 / 实机。切换时清空全部输出、输入和命名继电器缓存：缓存只代表当前模式下下发过的状态，
+    /// 否则仿真里点出的 DO 会在实机组写入时被一并写到真实板卡，界面也会把仿真状态当成实机状态显示。
+    /// </summary>
+    public bool Simulated
+    {
+        get => _simulated;
+        set
+        {
+            lock (_sync)
+            {
+                if (_simulated == value) return;
+                _simulated = value;
+                _matrixBus.Clear();
+                _matrixBusResistorMask.Clear();
+                _loadStates.Clear();
+                _doStates.Clear();
+                _diStates.Clear();
+                _pwmoStates.Clear();
+                _pwmiSimInputs.Clear();
+                _aiSimVolts.Clear();
+                _aoVolts.Clear();
+                _namedRelays.Clear();
+            }
+        }
+    }
     public string SubnetPrefix { get; set; } = DefaultSubnet;
     public int Port { get; set; } = DefaultPort;
     public int TimeoutMs { get; set; } = 500;
@@ -115,6 +152,12 @@ public sealed class LxiRsuClient : IDisposable
 
     /// <summary>Configure.ini 6 工位矩阵信号映射（Slot 1..6 -> Signal -> MatrixPoint）。</summary>
     public Dictionary<(int Slot, string Signal), RsuMatrixPoint> MatrixMap { get; } = new();
+
+    /// <summary>
+    /// 一个信号对应多个矩阵点位时的完整列表（Configure.ini 写 <c>Current_N = 1C1,2C2</c>）。
+    /// <see cref="MatrixMap"/> 里保存每个信号的第一个点位，兼容只认单点的旧调用方。
+    /// </summary>
+    public Dictionary<(int Slot, string Signal), IReadOnlyList<RsuMatrixPoint>> MatrixRoutes { get; } = new();
 
     /// <summary>34922A.ini 8 工位采集通道映射（DUT1..DUT8 -> Key -> ChannelSpec）。</summary>
     public Dictionary<(int Dut, string Key), string> DmmChannelMap { get; } = new();
@@ -186,11 +229,23 @@ public sealed class LxiRsuClient : IDisposable
         BuildRsuFrame(cardType, position, 0xA1, 0xCE, 0x00, 0x00);
 
     /// <summary>构造 M32X4 矩阵卡单通道切换帧（channel: 1..32, bus: 0=OFF, 1..4=BUS1..4）。</summary>
-    public static byte[] BuildMatrixSwitchFrame(byte position, byte channel, byte bus)
+    public static byte[] BuildMatrixSwitchFrame(byte position, byte channel, byte bus) =>
+        BuildMatrixSwitchFrame(LxiCardType.M32X4, position, channel, bus);
+
+    /// <summary>构造矩阵卡单通道切换帧（M32X4: channel 1..32、bus 0..4；M48X2: channel 1..48、bus 0..2；bus 0 为断开）。</summary>
+    public static byte[] BuildMatrixSwitchFrame(LxiCardType matrixCard, byte position, byte channel, byte bus)
     {
-        if (channel is < 1 or > 32) throw new ArgumentOutOfRangeException(nameof(channel), "M32X4 channel must be 1..32");
-        if (bus > 4) throw new ArgumentOutOfRangeException(nameof(bus), "M32X4 bus must be 0(OFF) or 1..4(BUS1..4)");
-        return BuildRsuFrame(LxiCardType.M32X4, position, 0xA0, 0x01, channel, bus);
+        var (maxCh, maxBus) = matrixCard switch
+        {
+            LxiCardType.M32X4 => (32, 4),
+            LxiCardType.M48X2 => (48, 2),
+            _ => throw new ArgumentException($"Unsupported matrix card type: {matrixCard}", nameof(matrixCard)),
+        };
+        if (channel < 1 || channel > maxCh)
+            throw new ArgumentOutOfRangeException(nameof(channel), $"{matrixCard} channel must be 1..{maxCh}");
+        if (bus > maxBus)
+            throw new ArgumentOutOfRangeException(nameof(bus), $"{matrixCard} bus must be 0(OFF) or 1..{maxBus}(BUS1..{maxBus})");
+        return BuildRsuFrame(matrixCard, position, 0xA0, 0x01, channel, bus);
     }
 
     /// <summary>构造 M32X4 矩阵卡总线 200Ω 串接电阻控制帧（channel=0, busMask: 0x00..0x0F 对应 BUS A~D）。</summary>
@@ -426,16 +481,26 @@ public sealed class LxiRsuClient : IDisposable
     // ============================ 高层操作 API ============================
 
     /// <summary>切换 M32X4 矩阵卡通道（channel: 1..32, bus: 0=OFF, 1..4=BUS1..4）。</summary>
-    public async Task SetMatrixChannelAsync(byte position, byte channel, byte bus, CancellationToken ct = default)
+    public Task SetMatrixChannelAsync(byte position, byte channel, byte bus, CancellationToken ct = default) =>
+        SetMatrixChannelAsync(LxiCardType.M32X4, position, channel, bus, ct);
+
+    /// <summary>切换 M32X4 / M48X2 矩阵卡通道（bus 0 为断开）。一个通道同一时刻只接一条总线。</summary>
+    public async Task SetMatrixChannelAsync(LxiCardType matrixCard, byte position, byte channel, byte bus, CancellationToken ct = default)
     {
-        var req = BuildMatrixSwitchFrame(position, channel, bus);
-        await TransceiveAsync(position, req, LxiCardType.M32X4, ct).ConfigureAwait(false);
+        var req = BuildMatrixSwitchFrame(matrixCard, position, channel, bus);
+        await TransceiveAsync(position, req, matrixCard, ct).ConfigureAwait(false);
         lock (_sync) _matrixBus[(position, channel)] = bus;
     }
 
     public byte GetMatrixChannelBus(byte position, byte channel)
     {
         lock (_sync) return _matrixBus.TryGetValue((position, channel), out var bus) ? bus : (byte)0;
+    }
+
+    /// <summary>本软件最后一次下发的 M32X4 总线 200Ω 电阻掩码（bit0..3 对应 BUS A~D，未下发过为 0）。</summary>
+    public byte GetMatrixBusResistorMask(byte position)
+    {
+        lock (_sync) return _matrixBusResistorMask.TryGetValue(position, out var mask) ? mask : (byte)0;
     }
 
     /// <summary>控制 M32X4 总线串接 200Ω 电阻（busMask: 0x00=全关, 0x0F=全开）。</summary>
@@ -466,7 +531,7 @@ public sealed class LxiRsuClient : IDisposable
         await TransceiveAsync(position, req, cardType, ct).ConfigureAwait(false);
         lock (_sync)
         {
-            if (cardType == LxiCardType.M32X4)
+            if (cardType is LxiCardType.M32X4 or LxiCardType.M48X2)
             {
                 foreach (var k in _matrixBus.Keys.Where(k => k.Pos == position).ToList())
                     _matrixBus.Remove(k);
@@ -525,6 +590,56 @@ public sealed class LxiRsuClient : IDisposable
         return result;
     }
 
+    /// <summary>回读 DIO45 一组（15 路）DO 实际输出状态，并用回读结果更新本地 DO 缓存。</summary>
+    public async Task<bool[]> ReadDioOutputGroupAsync(byte position, byte group, CancellationToken ct = default)
+    {
+        var req = BuildDioReadDoFrame(position, group);
+        await _dioWriteLock.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            var resp = await TransceiveAsync(position, req, LxiCardType.DIO45, ct).ConfigureAwait(false);
+            if (resp.Length < 25)
+                throw new InvalidDataException($"DIO45 DO readback must be 25 bytes, got {resp.Length}");
+            var result = new bool[15];
+            var groupIndex = group - 0xB1;
+            lock (_sync)
+            {
+                for (var i = 0; i < 15; i++)
+                {
+                    result[i] = resp[9 + i] != 0;
+                    _doStates[(position, (byte)(groupIndex * 15 + i + 1))] = result[i];
+                }
+            }
+            return result;
+        }
+        finally
+        {
+            _dioWriteLock.Release();
+        }
+    }
+
+    /// <summary>把 DIO45 三组共 45 路 DO 全部置低（逐组写 15 个 0，收到成功应答后更新缓存）。</summary>
+    public async Task ResetDioOutputsAsync(byte position, CancellationToken ct = default)
+    {
+        await _dioWriteLock.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            for (var groupIndex = 0; groupIndex < 3; groupIndex++)
+            {
+                var req = BuildDioWriteDoFrame(position, (byte)(0xB1 + groupIndex), new byte[15]);
+                await TransceiveAsync(position, req, LxiCardType.DIO45, ct).ConfigureAwait(false);
+                lock (_sync)
+                {
+                    for (var i = 0; i < 15; i++) _doStates[(position, (byte)(groupIndex * 15 + i + 1))] = false;
+                }
+            }
+        }
+        finally
+        {
+            _dioWriteLock.Release();
+        }
+    }
+
     /// <summary>设置 PWMO45 通道 PWM 输出（同时在仿真模式下同步对应 PWMI45 通道输入供回读验证）。</summary>
     public async Task SetPwmOutputAsync(byte position, byte channel, double frequencyHz, double dutyPercent, bool enable = true, CancellationToken ct = default)
     {
@@ -536,6 +651,29 @@ public sealed class LxiRsuClient : IDisposable
             var pwmiPos = CardPositions.GetValueOrDefault("PWMI45-1", (byte)4);
             _pwmiSimInputs[(pwmiPos, channel)] = enable ? (frequencyHz, dutyPercent) : (0, 0);
             _pwmiSimInputs[(position, channel)] = enable ? (frequencyHz, dutyPercent) : (0, 0);
+        }
+    }
+
+    /// <summary>本软件最后一次下发给 PWMO45 通道的设置；从未下发过返回 null。</summary>
+    public (double FrequencyHz, double DutyPercent, bool Enabled)? GetPwmOutputState(byte position, byte channel)
+    {
+        lock (_sync) return _pwmoStates.TryGetValue((position, channel), out var s) ? s : null;
+    }
+
+    /// <summary>清除 PWMO45 全部通道输出（0xA1 0xCE），成功后清空本地缓存。</summary>
+    public async Task ClearAllPwmOutputsAsync(byte position, CancellationToken ct = default)
+    {
+        var req = BuildPwmoClearAllFrame(position);
+        await TransceiveAsync(position, req, LxiCardType.PWMO45, ct).ConfigureAwait(false);
+        lock (_sync)
+        {
+            var pwmiPos = CardPositions.GetValueOrDefault("PWMI45-1", (byte)4);
+            foreach (var k in _pwmoStates.Keys.Where(k => k.Pos == position).ToList())
+            {
+                _pwmoStates.Remove(k);
+                _pwmiSimInputs[(pwmiPos, k.Ch)] = (0, 0);
+                _pwmiSimInputs[(position, k.Ch)] = (0, 0);
+            }
         }
     }
 
@@ -563,6 +701,112 @@ public sealed class LxiRsuClient : IDisposable
         lock (_sync) _aoVolts[(position, channel)] = volts;
     }
 
+    /// <summary>本软件最后一次下发给 AO15 通道的电压（V）；从未下发过返回 null。</summary>
+    public double? GetAoVoltage(byte position, byte channel)
+    {
+        lock (_sync) return _aoVolts.TryGetValue((position, channel), out var v) ? v : null;
+    }
+
+    /// <summary>Configure.ini 矩阵信号映射的快照（加锁复制）。</summary>
+    public IReadOnlyList<RsuMatrixPoint> GetMatrixMapSnapshot()
+    {
+        lock (_sync)
+        {
+            return MatrixMap
+                .SelectMany(kv => MatrixRoutes.TryGetValue(kv.Key, out var list) && list.Count > 0 ? list : [kv.Value])
+                .OrderBy(p => p.SlotIndex).ThenBy(p => p.CardName, StringComparer.OrdinalIgnoreCase).ThenBy(p => p.Channel).ThenBy(p => p.Bus)
+                .ToList();
+        }
+    }
+
+    /// <summary>板卡槽位映射的快照（加锁复制，供界面在后台导入 INI 时安全读取）。</summary>
+    public IReadOnlyDictionary<string, byte> GetCardPositionsSnapshot()
+    {
+        lock (_sync) return new Dictionary<string, byte>(CardPositions, StringComparer.OrdinalIgnoreCase);
+    }
+
+    /// <summary>
+    /// 广播查询机箱里的在位板卡。仿真模式直接按已配置的槽位映射返回；实机模式向 <c>子网.255</c> 发送 0xFF 查询帧，
+    /// 在超时时间内收集所有应答（同一槽位只取第一条）。
+    /// </summary>
+    public async Task<IReadOnlyList<LxiDiscoveredCard>> ScanCardsAsync(CancellationToken ct = default, int? listenMs = null)
+    {
+        var request = BuildBroadcastQueryFrame();
+        if (Simulated)
+        {
+            RecordTxFrame(request);
+            var cards = new List<LxiDiscoveredCard>();
+            foreach (var (name, pos) in GetCardPositionsSnapshot().OrderBy(kv => kv.Value))
+            {
+                if (!RsuCardCatalog.TryParseCardName(name, out var type) || cards.Any(c => c.Position == pos)) continue;
+                cards.Add(new LxiDiscoveredCard(type, pos, 0, 0, ResolveCardIp(pos)));
+            }
+            return cards;
+        }
+
+        await _ioLock.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            RecordTxFrame(request);
+            using var udp = new UdpClient { EnableBroadcast = true };
+            if (OperatingSystem.IsWindows())
+            {
+                try { udp.Client.IOControl(-1744830452, new byte[] { 0, 0, 0, 0 }, null); } // SIO_UDP_CONNRESET = false
+                catch { }
+            }
+            var endpoint = new IPEndPoint(IPAddress.Parse($"{SubnetPrefix}.255"), Port);
+            await udp.SendAsync(request, endpoint, ct).ConfigureAwait(false);
+
+            var found = new SortedDictionary<byte, LxiDiscoveredCard>();
+            using var listen = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            listen.CancelAfter(Math.Max(listenMs ?? TimeoutMs, 100));
+            try
+            {
+                while (true)
+                {
+                    var received = await udp.ReceiveAsync(listen.Token).ConfigureAwait(false);
+                    if (received.RemoteEndPoint.Port != Port) continue;
+                    foreach (var card in ParseDiscoveryReplies(received.Buffer, received.RemoteEndPoint.Address.ToString()))
+                    {
+                        // 只认槽位号合法、且来源 IP 正好是该槽位地址的应答（与 FigKey RSU 扫描一致），避免同网段其他设备的帧被当成板卡
+                        if (card.Position > RsuChassisLayout.MaxContiguousPosition || card.IpAddress != ResolveCardIp(card.Position)) continue;
+                        found.TryAdd(card.Position, card);
+                    }
+                }
+            }
+            catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+            {
+                // 监听时间到，返回已收到的应答
+            }
+            return found.Values.ToList();
+        }
+        finally
+        {
+            _ioLock.Release();
+        }
+    }
+
+    /// <summary>
+    /// 从一个 UDP 报文里取出所有合法的板卡应答（帧头 0x55 0xAA、帧长字段与校验和正确）。
+    /// 协议原文不在仓库里，应答第 8、9 字节暂按硬件 / 软件版本保存，只用于显示。
+    /// </summary>
+    public static IReadOnlyList<LxiDiscoveredCard> ParseDiscoveryReplies(byte[] datagram, string remoteIp)
+    {
+        var cards = new List<LxiDiscoveredCard>();
+        for (var offset = 0; offset + 10 <= datagram.Length; offset++)
+        {
+            if (datagram[offset] != 0x55 || datagram[offset + 1] != 0xAA) continue;
+            var length = BinaryPrimitives.ReadUInt16BigEndian(datagram.AsSpan(offset + 6, 2));
+            if (length is < 10 or > 64 || offset + length > datagram.Length) continue;
+            var frame = datagram.AsSpan(offset, length);
+            if (ComputeChecksum(frame[..^1]) != frame[^1]) continue;
+            cards.Add(new LxiDiscoveredCard((LxiCardType)frame[2], frame[3],
+                length > 10 ? frame[8] : (byte)0, length > 10 ? frame[9] : (byte)0, remoteIp));
+            offset += length - 1;
+        }
+        return cards;
+    }
+
     /// <summary>
     /// 执行脚本中的逻辑继电器 / ADO / 矩阵切换命令（如 BT_T、BT_F、ActiveH_T、ActiveH_F、ETH0-T、ETH1-T、Current_N 等）。
     /// 实机模式下仅允许已明确导入的矩阵映射（Configure.ini + 5U.ini），缺失映射或工位越界时立即拒绝，不自动猜测板卡/通道。
@@ -583,18 +827,30 @@ public sealed class LxiRsuClient : IDisposable
         var baseName = Regex.Replace(cmd, @"([_-][TF]|[_-]?(?:ON|OFF))$", "", RegexOptions.IgnoreCase).Trim();
         var slot = slotIndex + 1;
 
-        // 1. 优先匹配已配置的 Configure.ini 矩阵点位（如 Current_N+、M1、A7_FL+ 等）
-        if (MatrixMap.TryGetValue((slot, baseName), out var point))
+        // 1. 优先匹配已配置的 Configure.ini 矩阵点位（如 Current_N+、M1、A7_FL+ 等）；一个信号可对应多个点位，一起接通 / 断开
+        var routes = FindMatrixRoutes(slot, baseName);
+        if (routes.Count > 0)
         {
-            if (!CardPositions.TryGetValue("M32X4-1", out var m32Pos))
+            // 先把所有点位解析到板卡，缺板卡配置时一帧都不发
+            var targets = new List<(RsuMatrixPoint Point, LxiCardType Type, byte Position)>();
+            foreach (var point in routes)
             {
-                if (!Simulated)
-                    throw new InvalidOperationException($"RSU M32X4-1 card position is not configured for matrix signal '{baseName}' (slot {slot})");
-                m32Pos = 2;
+                if (!TryResolveMatrixCard(point.CardName, out var type, out var position))
+                {
+                    if (!Simulated)
+                        throw new InvalidOperationException($"RSU matrix card {point.CardName} position is not configured for matrix signal '{baseName}' (slot {slot})");
+                    (type, position) = (LxiCardType.M32X4, (byte)2);
+                }
+                targets.Add((point, type, position));
             }
-            await SetMatrixChannelAsync(m32Pos, point.Channel, turnOn ? point.Bus : (byte)0, ct).ConfigureAwait(false);
+            var parts = new List<string>();
+            foreach (var (point, type, position) in targets)
+            {
+                await SetMatrixChannelAsync(type, position, point.Channel, turnOn ? point.Bus : (byte)0, ct).ConfigureAwait(false);
+                parts.Add($"RSU {type}(slot={position}) CH{point.Channel} -> {(turnOn ? $"BUS{point.Bus}" : "OFF")} [{point}]");
+            }
             lock (_sync) _namedRelays[cmd] = turnOn;
-            return $"RSU M32X4(slot={m32Pos}) CH{point.Channel} -> {(turnOn ? $"BUS{point.Bus}" : "OFF")} [{point}]";
+            return string.Join("; ", parts);
         }
 
         // 2. 仿真模式下保留常用逻辑点位的闭环状态仿真；实机模式禁止未配置硬编码板卡/通道
@@ -732,8 +988,10 @@ public sealed class LxiRsuClient : IDisposable
                 if (_pwmiSimInputs.TryGetValue((pos, ch), out var sim))
                     (freq, duty) = sim;
             }
-            var periodNs = freq > 0 ? (uint)Math.Round(1_000_000_000.0 / freq) : 5_000_000u;
-            var highNs = (uint)Math.Round(periodNs * (duty / 100.0));
+            // 输出被设为 0 Hz（脚本里的 PWM 0|0 关闭输出）时，仿真的输入端测不到信号，高低电平时间都为 0
+            var noSignal = freq <= 0;
+            var periodNs = noSignal ? 0u : (uint)Math.Round(1_000_000_000.0 / freq);
+            var highNs = (uint)Math.Round(periodNs * (Math.Clamp(duty, 0, 100) / 100.0));
             var lowNs = periodNs - highNs;
             BinaryPrimitives.WriteUInt32BigEndian(resp.AsSpan(9, 4), highNs);
             BinaryPrimitives.WriteUInt32BigEndian(resp.AsSpan(13, 4), lowNs);
@@ -760,6 +1018,19 @@ public sealed class LxiRsuClient : IDisposable
                     var high = (_diStates.TryGetValue((pos, pin), out var d) && d) ||
                                (_doStates.TryGetValue((pos, pin), out var o) && o);
                     resp[9 + i] = high ? (byte)1 : (byte)0;
+                }
+            }
+        }
+        else if (card == LxiCardType.DIO45 && resp.Length == 25 && request[4] == 0xA1 && request[5] == 0x02)
+        {
+            // DO 回读：返回仿真缓存里的输出电平
+            var groupIndex = Math.Clamp(request[8] - 0xB1, 0, 2);
+            lock (_sync)
+            {
+                for (var i = 0; i < 15; i++)
+                {
+                    var pin = (byte)(groupIndex * 15 + i + 1);
+                    resp[9 + i] = _doStates.TryGetValue((pos, pin), out var o) && o ? (byte)1 : (byte)0;
                 }
             }
         }
@@ -829,45 +1100,64 @@ public sealed class LxiRsuClient : IDisposable
         }
     }
 
-    /// <summary>按 Configure.ini 格式导入工位矩阵信号映射（Slot = N 与 Signal = BusCChannel）。</summary>
-    public void LoadMatrixMapFromIni(string path)
+    /// <summary>
+    /// 按 Configure.ini 格式导入工位矩阵信号映射：<c>Slot = N</c> 开始一个 Module，之后每行 <c>信号名 = 点位[,点位...]</c>。
+    /// 点位写 <c>1C1</c>（主矩阵卡 M32X4-1 的 BUS1 / CH1）或 <c>M32X4-2:3C5</c>（指定矩阵卡）。格式见 <see cref="RsuMatrixConfig"/>。
+    /// </summary>
+    public void LoadMatrixMapFromIni(string path) => ApplyMatrixPoints(RsuMatrixConfig.Parse(File.ReadLines(path)));
+
+    /// <summary>用一组点位替换当前矩阵映射（同一 Module 同名信号的多个点位合成一组）。</summary>
+    public void ApplyMatrixPoints(IEnumerable<RsuMatrixPoint> points)
     {
-        var parsed = new Dictionary<(int Slot, string Signal), RsuMatrixPoint>();
-        var currentSlot = 0;
-        foreach (var raw in File.ReadLines(path))
-        {
-            var line = raw.Trim();
-            if (line.Length == 0 || line.StartsWith(';') || line.StartsWith('#') || line.StartsWith('/')) continue;
-            var eq = line.IndexOf('=');
-            if (eq <= 0) continue;
-            var key = line[..eq].Trim();
-            var val = line[(eq + 1)..].Trim();
-            if (key.Equals("Slot", StringComparison.OrdinalIgnoreCase))
-            {
-                if (int.TryParse(val, NumberStyles.Integer, CultureInfo.InvariantCulture, out var slot))
-                    currentSlot = slot;
-                continue;
-            }
-            if (currentSlot is < 1 or > 6) continue;
-            var cIdx = val.IndexOf('C', StringComparison.OrdinalIgnoreCase);
-            if (cIdx <= 0) continue;
-            if (byte.TryParse(val[..cIdx], NumberStyles.Integer, CultureInfo.InvariantCulture, out var bus) &&
-                byte.TryParse(val[(cIdx + 1)..], NumberStyles.Integer, CultureInfo.InvariantCulture, out var ch))
-            {
-                if (bus is < 1 or > 4 || ch is < 1 or > 32)
-                    throw new InvalidDataException($"Invalid RSU matrix point for slot {currentSlot}, '{key}': {val}");
-                if (parsed.Keys.Any(k => k.Slot == currentSlot && k.Signal.Equals(key, StringComparison.OrdinalIgnoreCase)))
-                    throw new InvalidDataException($"Ambiguous RSU matrix mapping for slot {currentSlot}, '{key}'");
-                parsed.Add((currentSlot, key), new RsuMatrixPoint(key, currentSlot, bus, ch));
-            }
-        }
+        var groups = points
+            .GroupBy(p => (p.SlotIndex, Signal: p.SignalName.Trim()), new SlotSignalComparer())
+            .ToList();
         lock (_sync)
         {
             MatrixMap.Clear();
-            foreach (var kv in parsed) MatrixMap[kv.Key] = kv.Value;
+            MatrixRoutes.Clear();
+            foreach (var g in groups)
+            {
+                var list = g.ToList();
+                MatrixMap[g.Key] = list[0];
+                MatrixRoutes[g.Key] = list;
+            }
         }
     }
 
+    /// <summary>按 Module 和信号名（不区分大小写）找矩阵点位：先找多点位配置，再找单点映射。</summary>
+    public IReadOnlyList<RsuMatrixPoint> FindMatrixRoutes(int slot, string signal)
+    {
+        lock (_sync)
+        {
+            foreach (var (key, list) in MatrixRoutes)
+                if (key.Slot == slot && key.Signal.Equals(signal, StringComparison.OrdinalIgnoreCase) && list.Count > 0)
+                    return list.ToList();
+            if (MatrixMap.TryGetValue((slot, signal), out var exact)) return [exact];
+            foreach (var (key, point) in MatrixMap)
+                if (key.Slot == slot && key.Signal.Equals(signal, StringComparison.OrdinalIgnoreCase))
+                    return [point];
+            return [];
+        }
+    }
+
+    /// <summary>按板卡名（如 M32X4-1）查矩阵卡的槽位号和型号；没有配置或不是矩阵卡时返回 false。</summary>
+    public bool TryResolveMatrixCard(string cardName, out LxiCardType type, out byte position)
+    {
+        type = default;
+        position = 0;
+        if (!RsuCardCatalog.TryParseCardName(cardName, out type) || RsuCardCatalog.Find(type)?.Kind != RsuCardKind.Matrix) return false;
+        lock (_sync) return CardPositions.TryGetValue(cardName.Trim(), out position);
+    }
+
+    private sealed class SlotSignalComparer : IEqualityComparer<(int Slot, string Signal)>
+    {
+        public bool Equals((int Slot, string Signal) x, (int Slot, string Signal) y) =>
+            x.Slot == y.Slot && string.Equals(x.Signal, y.Signal, StringComparison.OrdinalIgnoreCase);
+
+        public int GetHashCode((int Slot, string Signal) obj) =>
+            HashCode.Combine(obj.Slot, StringComparer.OrdinalIgnoreCase.GetHashCode(obj.Signal));
+    }
     /// <summary>按 34922A.ini 格式导入 DUT 采集通道映射（[DUTn] 下 Key = "ChannelSpec"）。</summary>
     public void LoadDmmChannelMapFromIni(string path)
     {
@@ -911,6 +1201,7 @@ public sealed class LxiRsuClient : IDisposable
         {
             CardPositions.Clear();
             MatrixMap.Clear();
+            MatrixRoutes.Clear();
             DmmChannelMap.Clear();
         }
 
@@ -1017,12 +1308,13 @@ public static class LxiAiNativeClient
     internal static float[][] AcquireChannelsDirect(Bench.LegacyLxiAiProfile profile)
     {
         EnsureAvailable();
+        EnsureLocalIpAssigned(profile);
         var connectParams = string.IsNullOrWhiteSpace(profile.LocalIp)
             ? $"--serverIp {profile.ServerIp}"
             : $"--serverIp {profile.ServerIp} --localIp {profile.LocalIp}";
         var id = LXIConnect(connectParams);
         if (id <= 0)
-            throw new IOException($"LXIConnect('{connectParams}') failed ({id}).");
+            throw new IOException($"LXIConnect('{connectParams}') failed ({id}). Check that the LXI card {profile.ServerIp} is powered and reachable from this PC.");
         try
         {
             var isHigh = profile.RateHz > 100_000;
@@ -1128,6 +1420,23 @@ public static class LxiAiNativeClient
     }
 
     private static void EnsureAvailable() => FkNative.EnsureAvailable(LibName, "LXI_AI");
+
+    /// <summary>
+    /// 配置里写了 --localIp 时，这个地址必须已经配在本机某块网卡上，否则 LXIConnect 只会返回一个错误码。
+    /// 换电脑后最常见的就是漏配这个地址，所以提前给出明确提示。
+    /// </summary>
+    private static void EnsureLocalIpAssigned(Bench.LegacyLxiAiProfile profile)
+    {
+        var local = profile.LocalIp?.Trim();
+        if (string.IsNullOrEmpty(local) || !System.Net.IPAddress.TryParse(local, out var wanted)) return;
+        if (LocalUnicastAddresses().Any(a => a.Equals(wanted))) return;
+        throw new IOException(
+            $"LXI_AI local IP {local} is not assigned to any network adapter on this PC. " +
+            $"Add {local} to the adapter connected to the LXI card {profile.ServerIp}, or change --localIp in the hardware configuration.");
+    }
+
+    private static IEnumerable<System.Net.IPAddress> LocalUnicastAddresses() =>
+        FigKeyTestSuite.Core.Comm.LocalNetworkAddresses.GetUnicastAddresses().Select(a => a.Address);
 
     public static double ComputeDc(ReadOnlySpan<float> samples)
     {

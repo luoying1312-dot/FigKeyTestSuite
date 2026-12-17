@@ -181,9 +181,14 @@ public sealed partial class TestEngine
     /// <param name="station">DV 多工位并行时的工位（单 DUT 为 null）。</param>
     /// <param name="cancellationToken">整个测试批次的中止信号。</param>
     /// <param name="cycle">循环测试批次和轮次，单轮时为 null。</param>
-    public async Task<RunRecord> RunAsync(ProductProfile profile, TestProject project,
+    public Task<RunRecord> RunAsync(ProductProfile profile, TestProject project,
         IReadOnlyList<TestItemDefinition> items, RunMode mode, StationConfig? station = null,
-        CancellationToken cancellationToken = default, TestCycle? cycle = null)
+        CancellationToken cancellationToken = default, TestCycle? cycle = null) =>
+        RunCoreAsync(profile, project, items, mode, station, cancellationToken, cycle);
+
+    internal async Task<RunRecord> RunCoreAsync(ProductProfile profile, TestProject project,
+        IReadOnlyList<TestItemDefinition> items, RunMode mode, StationConfig? station,
+        CancellationToken cancellationToken, TestCycle? cycle, bool keepDiagnosticAndCan = false)
     {
         if (HoldsDebugLease)
             throw new InvalidOperationException("This station holds a debug session. Release it before starting a run so hardware preparation does not start.");
@@ -251,6 +256,9 @@ public sealed partial class TestEngine
             IDisposable? sharedGroupLock = null;
             var sharedGroupLockKind = SharedInstrumentLockKind.None;
             string? sharedGroupLockName = null;
+            var serialGroupLocks = _hub.SharedBench is not null && !_hub.Simulated
+                ? SharedBenchCoordinator.ResolveSerialGroupLocks(items)
+                : null;
             var dmcManual = !_hub.Simulated ? _hub.Bench?.Station(ctx.StationIndex)?.DmcManual : null;
             // 分组切换时不再复位 IO 继电器（继电器状态按脚本走）；只在本次运行结束时，若跑过 IO/AIRBAG/A2B 组则统一复位一次
             string? activeIoGroup = null;
@@ -298,7 +306,7 @@ public sealed partial class TestEngine
                     try { await stepBench.SyncAllStationsAsync(ctx.StationIndex, $"{item.Group} {item.Name}", ct).ConfigureAwait(false); }
                     catch (OperationCanceledException) when (ct.IsCancellationRequested) { }
                 }
-                if (Bench.DmcManualConfig.IsIoRelayTestGroup(item.Group) && abortReason.Length == 0 && !ct.IsCancellationRequested)
+                if (!ExcelScriptLoader.IsUnavailable(item) && Bench.DmcManualConfig.IsIoRelayTestGroup(item.Group) && abortReason.Length == 0 && !ct.IsCancellationRequested)
                     activeIoGroup = item.Group;
                 TestResult result;
                 if (ct.IsCancellationRequested || abortReason.Length > 0)
@@ -311,6 +319,27 @@ public sealed partial class TestEngine
                         : unstoppedStepReason.Length > 0
                             ? $"Aborted because previous step {unstoppedStepReason} is still running in the background and still owns the device"
                             : $"Aborted after critical item {abortReason} failed";
+                }
+                else if (mode == RunMode.DvPvAuto && ExcelScriptLoader.IsUnavailable(item))
+                {
+                    // 独占分组内跳过单步（如脚本个别行笔误）时不得中途释放分组锁，
+                    // 否则排队的其他工位会立刻插队切走 SP6T / 改写 CMW100，导致后续步骤串台。
+                    // 仅当离开当前持锁分组（或新分组不需要当前锁）时才释放。
+                    if (sharedGroupLock is not null)
+                    {
+                        var skipKind = _hub.SharedBench is not null && !_hub.Simulated
+                            ? SharedBenchCoordinator.GetGroupLockKind(item, serialGroupLocks)
+                            : SharedInstrumentLockKind.None;
+                        if (skipKind != sharedGroupLockKind ||
+                            !string.Equals(sharedGroupLockName, item.Group, StringComparison.OrdinalIgnoreCase))
+                        {
+                            ReleaseSharedGroupLock();
+                        }
+                    }
+                    result = NewResult(item);
+                    result.Status = TestStatus.Skipped;
+                    result.Message = item.Params.GetString("reason", "Missing bench data");
+                    run.UnavailableSteps++;
                 }
                 else if (item.Executor == ReportExecutorKey)
                 {
@@ -368,7 +397,7 @@ public sealed partial class TestEngine
                         else
                         {
                             var requiredKind = _hub.SharedBench is not null && !_hub.Simulated
-                                ? SharedBenchCoordinator.GetGroupLockKind(item)
+                                ? SharedBenchCoordinator.GetGroupLockKind(item, serialGroupLocks)
                                 : SharedInstrumentLockKind.None;
                             if (requiredKind != SharedInstrumentLockKind.None)
                             {
@@ -453,10 +482,11 @@ public sealed partial class TestEngine
                         TestCategory.PT => project.PtPolicy,
                         _ => FailPolicy.Skip,
                     };
-                    if (figKey is not null ? FigKeyRun.ShouldStop(item, result) : item.AbortOnFail || policy == FailPolicy.Abort)
+                    var critical = item.AbortOnFail || SharedBenchCoordinator.IsSharedPowerStep(item);
+                    if (figKey is not null ? FigKeyRun.ShouldStop(item, result) : critical || policy == FailPolicy.Abort)
                     {
                         abortReason = item.Id;
-                        Write(item.Id, "ERROR", item.AbortOnFail ? "Critical step failed. Remaining tests aborted." : "Abort-on-failure policy triggered. Remaining tests aborted.");
+                        Write(item.Id, "ERROR", critical ? "Critical step failed. Remaining tests aborted." : "Abort-on-failure policy triggered. Remaining tests aborted.");
                     }
                 }
             }
@@ -514,22 +544,8 @@ public sealed partial class TestEngine
                 }
                 run.EndTime = DateTime.Now;
                 runClock.Stop();
-                if (_hub.HasUnstoppedStep)
-                {
-                    Write("", "WARN", "Skipped leaving diagnostic session because a previous step is still running in the background.");
-                }
-                else
-                {
-                    try { await LeaveDiagnosticSessionAsync().ConfigureAwait(false); }
-                    catch (Exception error) { Write("", "WARN", "Could not leave diagnostic session: " + error.Message); }
-                }
-                // 脚本开始的周期报文不能在执行结束后继续往总线上发
-                try
-                {
-                    var cyclic = await _hub.CloseScriptCanAsync().ConfigureAwait(false);
-                    if (cyclic > 0) Write("", "INFO", $"Stopped {cyclic} active cyclic messages from the script");
-                }
-                catch (Exception error) { Write("", "WARN", "Could not close script CAN channels: " + error.Message); }
+                if (!keepDiagnosticAndCan)
+                    await FinishDiagnosticAndCanAsync().ConfigureAwait(false);
                 if (!_hub.Simulated && _hub.Bench?.Station(ctx?.StationIndex ?? (station?.Index ?? 0))?.DmcManual is { } dmcEnd)
                 {
                     try { dmcEnd.StopPwmOutputs(CancellationToken.None); }
@@ -595,7 +611,7 @@ public sealed partial class TestEngine
         var outcome = await StepRetry.RunAsync(item, c => ExecuteItemOnceAsync(item, ctx, c),
             message => Write(item.Id, "INFO", message), ct).ConfigureAwait(false);
         var result = outcome.Result;
-        if (item.WarnOnly && result.Status is TestStatus.Fail or TestStatus.Error)
+        if (item.WarnOnly && !SharedBenchCoordinator.IsSharedPowerStep(item) && result.Status is TestStatus.Fail or TestStatus.Error)
         {
             result.Status = TestStatus.Warn;
             result.Message = "[Warning] " + result.Message;
@@ -713,6 +729,25 @@ public sealed partial class TestEngine
             error = e.Message;
             return new List<string>();
         }
+    }
+
+    internal async Task FinishDiagnosticAndCanAsync()
+    {
+        if (_hub.HasUnstoppedStep)
+            Write("", "WARN", "Skipped leaving diagnostic session because a previous step is still running in the background.");
+        else
+        {
+            try { await LeaveDiagnosticSessionAsync().ConfigureAwait(false); }
+            catch (Exception error) { Write("", "WARN", "Could not leave diagnostic session: " + error.Message); }
+        }
+
+        // 脚本开始的周期报文不能在执行结束后继续往总线上发。
+        try
+        {
+            var cyclic = await _hub.CloseScriptCanAsync().ConfigureAwait(false);
+            if (cyclic > 0) Write("", "INFO", $"Stopped {cyclic} active cyclic messages from the script");
+        }
+        catch (Exception error) { Write("", "WARN", "Could not close script CAN channels: " + error.Message); }
     }
 
     /// <summary>执行结束后停止 TesterPresent 并回到默认会话（尽力而为）。</summary>

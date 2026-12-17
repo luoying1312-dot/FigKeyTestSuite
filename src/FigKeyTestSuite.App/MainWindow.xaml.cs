@@ -24,34 +24,6 @@ public sealed class MissingTelemetryTextConverter : IValueConverter
         Binding.DoNothing;
 }
 
-public sealed class StepDurationTextConverter : IValueConverter
-{
-    public object Convert(object value, Type targetType, object parameter, CultureInfo culture)
-    {
-        if (value is not string text)
-            return value;
-
-        const string separator = "Hour:";
-        const string suffix = "Minute";
-        int separatorIndex = text.IndexOf(separator, StringComparison.Ordinal);
-        if (separatorIndex < 1 || !text.EndsWith(suffix, StringComparison.Ordinal))
-            return text;
-
-        int minutesStart = separatorIndex + separator.Length;
-        int minutesLength = text.Length - minutesStart - suffix.Length;
-        if (minutesLength < 1 ||
-            !long.TryParse(text.AsSpan(0, separatorIndex), NumberStyles.None, CultureInfo.InvariantCulture, out long hours) ||
-            !int.TryParse(text.AsSpan(minutesStart, minutesLength), NumberStyles.None, CultureInfo.InvariantCulture, out int minutes) ||
-            minutes >= 60)
-            return text;
-
-        return FormattableString.Invariant($"{hours:00}:{minutes:00}:00");
-    }
-
-    public object ConvertBack(object value, Type targetType, object parameter, CultureInfo culture) =>
-        Binding.DoNothing;
-}
-
 public partial class MainWindow : Window
 {
     private readonly MainViewModel _vm;
@@ -244,6 +216,7 @@ public partial class MainWindow : Window
 
     private void HistoryGrid_MouseDoubleClick(object sender, MouseButtonEventArgs e)
     {
+        if (e.OriginalSource is not DependencyObject source || FindAncestor<DataGridRow>(source) is null) return;
         if (_vm.LoadHistoryCommand.CanExecute(null)) _vm.LoadHistoryCommand.Execute(null);
     }
 
@@ -358,8 +331,38 @@ public partial class MainWindow : Window
     private void OpenDisplayRelay_Click(object sender, RoutedEventArgs e) =>
         new UtsDisplayRelayWindow(() => _vm.ActiveDisplayRsu, () => _vm.IsRunning) { Owner = this }.Show();
 
+    private void OpenRsuChassis_Click(object sender, RoutedEventArgs e)
+    {
+        var existing = Application.Current.Windows.OfType<UtsRsuChassisWindow>().FirstOrDefault();
+        if (existing is not null)
+        {
+            if (existing.WindowState == WindowState.Minimized)
+                existing.WindowState = WindowState.Normal;
+            existing.Activate();
+            return;
+        }
+        new UtsRsuChassisWindow(_vm.CreateRsuChassisContext()) { Owner = this }.Show();
+    }
+
+    private void OpenZhongshengIo_Click(object sender, RoutedEventArgs e)
+    {
+        var existing = Application.Current.Windows.OfType<UtsZhongshengIoWindow>().FirstOrDefault();
+        if (existing is not null)
+        {
+            if (existing.WindowState == WindowState.Minimized)
+                existing.WindowState = WindowState.Normal;
+            existing.Activate();
+            return;
+        }
+        new UtsZhongshengIoWindow(_vm.CreateZhongshengIoContext()) { Owner = this }.Show();
+    }
+
     private void OpenScreenDisplay_Click(object sender, RoutedEventArgs e) =>
-        new UtsScreenDisplayWindow(() => _vm.AllScriptItems) { Owner = this }.Show();
+        new UtsScreenDisplayWindow(
+            () => _vm.AllScriptItems,
+            () => (_vm.Project.Uts.Tuning?.ScreenOnlyCurrentRun ?? true) ? _vm.ScreenDisplaySince : null,
+            idx => _vm.IsStationEnabledForScreenDisplay(idx),
+            () => _vm.Project.Uts.Tuning?.ScreenRefreshSec ?? 2) { Owner = this }.Show();
 
     private void OpenNiMax_Click(object sender, RoutedEventArgs e)
     {

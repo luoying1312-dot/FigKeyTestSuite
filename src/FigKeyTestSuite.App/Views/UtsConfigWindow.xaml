@@ -954,15 +954,59 @@
                                     </Border>
                                 </StackPanel>
                             </Border>
+
+                            <!-- 测试/休眠切换输入：读中盛 RS485 IO 模块的一路 DI，决定循环测试何时测试、何时休眠 -->
+                            <Border Style="{StaticResource SectionCard}" Margin="0,14,0,0">
+                                <StackPanel>
+                                    <TextBlock Text="{loc:Tr Cfg.Sys.SleepIoCard}" Style="{StaticResource CardTitleStyle}" />
+                                    <Border Style="{StaticResource CardDividerStyle}" />
+
+                                    <Border Style="{StaticResource InnerSubCard}" Padding="12,8" Margin="0,0,0,10">
+                                        <DockPanel>
+                                            <ToggleButton DockPanel.Dock="Right" Style="{StaticResource LabViewRoundLedStyle}"
+                                                          IsChecked="{Binding Project.Uts.SleepIoEnabled}"
+                                                          VerticalAlignment="Center"
+                                                          ToolTip="{loc:Tr Cfg.Tip.SleepIoEnabled}" />
+                                            <StackPanel VerticalAlignment="Center" Margin="0,0,10,0">
+                                                <TextBlock Text="{loc:Tr Cfg.Sys.SleepIoEnable}" FontWeight="SemiBold" Foreground="{StaticResource TextBrush}" FontSize="12" />
+                                                <TextBlock Text="{loc:Tr Cfg.Sys.SleepIoDesc}" Style="{StaticResource HintTextStyle}" TextWrapping="Wrap" />
+                                            </StackPanel>
+                                        </DockPanel>
+                                    </Border>
+
+                                    <UniformGrid Columns="2">
+                                        <StackPanel Margin="0,0,8,8">
+                                            <TextBlock Text="{loc:Tr Cfg.Sys.SleepIoPort}" Style="{StaticResource FieldLabelStyle}" />
+                                            <TextBox Text="{Binding Project.Uts.SleepIoPort, UpdateSourceTrigger=PropertyChanged}" FontFamily="Consolas" />
+                                        </StackPanel>
+                                        <StackPanel Margin="8,0,0,8">
+                                            <TextBlock Text="{loc:Tr Cfg.Sys.SleepIoBaud}" Style="{StaticResource FieldLabelStyle}" />
+                                            <TextBox Text="{Binding Project.Uts.SleepIoBaudRate}" FontFamily="Consolas" />
+                                        </StackPanel>
+                                        <StackPanel Margin="0,0,8,0">
+                                            <TextBlock Text="{loc:Tr Cfg.Sys.SleepIoSlave}" Style="{StaticResource FieldLabelStyle}" />
+                                            <TextBox Text="{Binding Project.Uts.SleepIoSlaveId}" FontFamily="Consolas" />
+                                        </StackPanel>
+                                        <StackPanel Margin="8,0,0,0">
+                                            <TextBlock Text="{loc:Tr Cfg.Sys.SleepIoInput}" Style="{StaticResource FieldLabelStyle}"
+                                                       ToolTip="{loc:Tr Cfg.Tip.SleepIoInput}" />
+                                            <TextBox Text="{Binding Project.Uts.SleepIoInputAddress}" FontFamily="Consolas"
+                                                     ToolTip="{loc:Tr Cfg.Tip.SleepIoInput}" />
+                                        </StackPanel>
+                                    </UniformGrid>
+                                    <CheckBox Content="{loc:Tr Cfg.Sys.SleepIoWorkWhenHigh}" IsChecked="{Binding Project.Uts.SleepIoWorkWhenHigh}" Margin="0,10,0,0" />
+                                </StackPanel>
+                            </Border>
                         </StackPanel>
 
-                        <!-- 第 2 列：以太网交换机 + P7/P8 并排对照（无需切 Tab！） -->
-                        <Border Grid.Column="2" Style="{StaticResource SectionCard}" VerticalAlignment="Top">
+                        <!-- 第 2 列：以太网交换机 + 模拟测试开关 -->
+                        <StackPanel Grid.Column="2">
+                        <Border Style="{StaticResource SectionCard}" VerticalAlignment="Top">
                             <StackPanel>
                                 <TextBlock Text="{loc:Tr Cfg.Sys.EthSwitchCard}" Style="{StaticResource CardTitleStyle}" />
                                 <Border Style="{StaticResource CardDividerStyle}" />
 
-                                <UniformGrid Columns="2" Margin="0,0,0,14">
+                                <UniformGrid Columns="2">
                                     <StackPanel Margin="0,0,8,0">
                                         <TextBlock Text="{loc:Tr Cfg.Sys.Eth1SwitchIp}" Style="{StaticResource FieldLabelStyle}" />
                                         <TextBox Text="{Binding Project.Uts.Eth1SwitchIp}" FontFamily="Consolas" />
@@ -972,57 +1016,32 @@
                                         <TextBox Text="{Binding Project.Uts.Eth2SwitchIp}" FontFamily="Consolas" />
                                     </StackPanel>
                                 </UniformGrid>
-
-                                <!-- P7 / P8 两列对照矩阵 -->
-                                <Border Style="{StaticResource InnerSubCard}">
-                                    <Grid>
-                                        <Grid.ColumnDefinitions>
-                                            <ColumnDefinition Width="Auto" MinWidth="78" />
-                                            <ColumnDefinition Width="*" />
-                                            <ColumnDefinition Width="12" />
-                                            <ColumnDefinition Width="*" />
-                                        </Grid.ColumnDefinitions>
-                                        <Grid.RowDefinitions>
-                                            <RowDefinition Height="26" />
-                                            <RowDefinition Height="30" />
-                                            <RowDefinition Height="30" />
-                                            <RowDefinition Height="30" />
-                                            <RowDefinition Height="30" />
-                                            <RowDefinition Height="30" />
-                                            <RowDefinition Height="30" />
-                                        </Grid.RowDefinitions>
-
-                                        <TextBlock Grid.Row="0" Grid.Column="0" Text="{loc:Tr Common.Station}" FontWeight="Bold" Foreground="{StaticResource MutedBrush}" VerticalAlignment="Center" Margin="0,0,10,0" />
-                                        <TextBlock Grid.Row="0" Grid.Column="1" Text="TX IP end · P7" FontWeight="Bold" Foreground="{StaticResource AccentBrush}" VerticalAlignment="Center" />
-                                        <TextBlock Grid.Row="0" Grid.Column="3" Text="TX IP end · P8" FontWeight="Bold" Foreground="{StaticResource AccentBrush}" VerticalAlignment="Center" />
-
-                                        <TextBlock Grid.Row="1" Grid.Column="0" Text="Module 1" Style="{StaticResource GridFieldLabelStyle}" />
-                                        <TextBox Grid.Row="1" Grid.Column="1" Text="{Binding Project.Uts.TxIpEndP7[0]}" FontFamily="Consolas" />
-                                        <TextBox Grid.Row="1" Grid.Column="3" Text="{Binding Project.Uts.TxIpEndP8[0]}" FontFamily="Consolas" />
-
-                                        <TextBlock Grid.Row="2" Grid.Column="0" Text="Module 2" Style="{StaticResource GridFieldLabelStyle}" />
-                                        <TextBox Grid.Row="2" Grid.Column="1" Text="{Binding Project.Uts.TxIpEndP7[1]}" FontFamily="Consolas" />
-                                        <TextBox Grid.Row="2" Grid.Column="3" Text="{Binding Project.Uts.TxIpEndP8[1]}" FontFamily="Consolas" />
-
-                                        <TextBlock Grid.Row="3" Grid.Column="0" Text="Module 3" Style="{StaticResource GridFieldLabelStyle}" />
-                                        <TextBox Grid.Row="3" Grid.Column="1" Text="{Binding Project.Uts.TxIpEndP7[2]}" FontFamily="Consolas" />
-                                        <TextBox Grid.Row="3" Grid.Column="3" Text="{Binding Project.Uts.TxIpEndP8[2]}" FontFamily="Consolas" />
-
-                                        <TextBlock Grid.Row="4" Grid.Column="0" Text="Module 4" Style="{StaticResource GridFieldLabelStyle}" />
-                                        <TextBox Grid.Row="4" Grid.Column="1" Text="{Binding Project.Uts.TxIpEndP7[3]}" FontFamily="Consolas" />
-                                        <TextBox Grid.Row="4" Grid.Column="3" Text="{Binding Project.Uts.TxIpEndP8[3]}" FontFamily="Consolas" />
-
-                                        <TextBlock Grid.Row="5" Grid.Column="0" Text="Module 5" Style="{StaticResource GridFieldLabelStyle}" />
-                                        <TextBox Grid.Row="5" Grid.Column="1" Text="{Binding Project.Uts.TxIpEndP7[4]}" FontFamily="Consolas" />
-                                        <TextBox Grid.Row="5" Grid.Column="3" Text="{Binding Project.Uts.TxIpEndP8[4]}" FontFamily="Consolas" />
-
-                                        <TextBlock Grid.Row="6" Grid.Column="0" Text="Module 6" Style="{StaticResource GridFieldLabelStyle}" />
-                                        <TextBox Grid.Row="6" Grid.Column="1" Text="{Binding Project.Uts.TxIpEndP7[5]}" FontFamily="Consolas" />
-                                        <TextBox Grid.Row="6" Grid.Column="3" Text="{Binding Project.Uts.TxIpEndP8[5]}" FontFamily="Consolas" />
-                                    </Grid>
-                                </Border>
                             </StackPanel>
                         </Border>
+
+                        <!-- 模拟测试开关：管理员专用，本次运行有效 -->
+                        <Border Style="{StaticResource SectionCard}" Margin="0,14,0,0">
+                            <StackPanel>
+                                <TextBlock Text="{loc:Tr Sim.Card}" Style="{StaticResource CardTitleStyle}" />
+                                <Border Style="{StaticResource CardDividerStyle}" />
+                                <Border Style="{StaticResource InnerSubCard}" Padding="12,8">
+                                    <DockPanel>
+                                        <ToggleButton x:Name="SimulationToggle" DockPanel.Dock="Right" Style="{StaticResource LabViewRoundLedStyle}"
+                                                      IsChecked="{Binding SimulationModeEnabled, Mode=OneWay}"
+                                                      Click="OnSimulationToggleClick"
+                                                      VerticalAlignment="Center"
+                                                      ToolTip="{loc:Tr Sim.Tip}" />
+                                        <StackPanel VerticalAlignment="Center" Margin="0,0,10,0">
+                                            <TextBlock Text="{loc:Tr Sim.Title}" FontWeight="SemiBold" Foreground="{StaticResource TextBrush}" FontSize="12" />
+                                            <TextBlock Text="{loc:Tr Sim.Desc}" Style="{StaticResource HintTextStyle}" TextWrapping="Wrap" />
+                                        </StackPanel>
+                                    </DockPanel>
+                                </Border>
+                                <TextBlock Text="{loc:Tr Sim.AdminHint}" Style="{StaticResource HintTextStyle}" TextWrapping="Wrap"
+                                           Foreground="{StaticResource WarnBrush}" Margin="0,6,0,0" />
+                            </StackPanel>
+                        </Border>
+                        </StackPanel>
 
                         <!-- 第 3 列：LVDS & Ping/Iperf 网络 + LIN 波特率 -->
                         <StackPanel Grid.Column="4">
@@ -1643,7 +1662,7 @@
             <!-- ==================== Tab 5: Project & Advanced (全宽双列卡片 + 展开子表) ==================== -->
             <TabItem Header="{loc:Tr Cfg.Tab.ProjectAdvanced}" Style="{StaticResource MainNavTabItemStyle}">
                 <Border Margin="14,12" Style="{StaticResource SectionCard}" Padding="10">
-                    <TabControl Background="{StaticResource PanelBrush}" BorderBrush="{StaticResource SubtleBorderBrush}"
+                    <TabControl x:Name="ProjectSubTabs" Background="{StaticResource PanelBrush}" BorderBrush="{StaticResource SubtleBorderBrush}"
                                 ItemContainerStyle="{StaticResource SubNavTabItemStyle}">
                         <TabItem Header="{loc:Tr Cfg.Proj.ParamsTab}">
                             <ScrollViewer VerticalScrollBarVisibility="Auto" Padding="10,10"
@@ -1847,83 +1866,27 @@
                             </ScrollViewer>
                         </TabItem>
 
-                        <TabItem Header="{loc:Tr Cfg.Proj.StepsTab}">
-                            <Grid Margin="8,10,8,4">
-                                <Grid.RowDefinitions>
-                                    <RowDefinition Height="Auto" />
-                                    <RowDefinition Height="*" />
-                                </Grid.RowDefinitions>
-                                <StackPanel Grid.Row="0" Orientation="Horizontal" Margin="0,0,0,8">
-                                    <Button Content="{loc:Tr Common.CheckAll}" Click="OnSequenceSelectAll" Style="{StaticResource CfgCompactButton}" Margin="0,0,6,0" />
-                                    <Button Content="{loc:Tr Common.Defaults}" Click="OnSequenceDefault" Style="{StaticResource CfgCompactButton}" Margin="0,0,6,0" />
-                                    <Button Content="{loc:Tr Common.UncheckAll}" Click="OnSequenceSelectNone" Style="{StaticResource CfgCompactButton}" />
-                                </StackPanel>
-                                <DataGrid Grid.Row="1" x:Name="SequenceGrid" ItemsSource="{Binding FunctionItems}"
-                                          HeadersVisibility="Column" GridLinesVisibility="All" RowHeight="26" FontSize="11.5"
-                                          RowStyle="{StaticResource CheckableGridRowStyle}"
-                                          CellStyle="{StaticResource CheckableGridCellStyle}">
-                                    <DataGrid.Columns>
-                                        <DataGridTemplateColumn Header="{loc:Tr Cfg.Col.TestQ}" Width="56" IsReadOnly="True">
-                                            <DataGridTemplateColumn.CellTemplate>
-                                                <DataTemplate>
-                                                    <Button Style="{StaticResource GridToggleBadgeButtonStyle}" Click="OnToggleStepCheckClick">
-                                                        <Border Width="20" Height="20" CornerRadius="4" BorderThickness="1.5">
-                                                            <Border.Style>
-                                                                <Style TargetType="Border">
-                                                                    <Setter Property="Background" Value="#FFFFFF" />
-                                                                    <Setter Property="BorderBrush" Value="#CBD5E1" />
-                                                                    <Style.Triggers>
-                                                                        <DataTrigger Binding="{Binding IsChecked}" Value="True">
-                                                                            <Setter Property="Background" Value="#16A34A" />
-                                                                            <Setter Property="BorderBrush" Value="#15803D" />
-                                                                        </DataTrigger>
-                                                                    </Style.Triggers>
-                                                                </Style>
-                                                            </Border.Style>
-                                                            <TextBlock HorizontalAlignment="Center" VerticalAlignment="Center" FontWeight="Bold" FontSize="12">
-                                                                <TextBlock.Style>
-                                                                    <Style TargetType="TextBlock">
-                                                                        <Setter Property="Text" Value="✕" />
-                                                                        <Setter Property="Foreground" Value="#CBD5E1" />
-                                                                        <Style.Triggers>
-                                                                            <DataTrigger Binding="{Binding IsChecked}" Value="True">
-                                                                                <Setter Property="Text" Value="✓" />
-                                                                                <Setter Property="Foreground" Value="White" />
-                                                                            </DataTrigger>
-                                                                        </Style.Triggers>
-                                                                    </Style>
-                                                                </TextBlock.Style>
-                                                            </TextBlock>
-                                                        </Border>
-                                                    </Button>
-                                                </DataTemplate>
-                                            </DataGridTemplateColumn.CellTemplate>
-                                        </DataGridTemplateColumn>
-                                        <DataGridTextColumn Header="{loc:Tr Main.Col.StepNo}" Binding="{Binding Definition.Id}" Width="110" IsReadOnly="True" FontFamily="Consolas" />
-                                        <DataGridTextColumn Header="{loc:Tr Cfg.Col.PartGroup}" Binding="{Binding Definition.Group}" Width="150" IsReadOnly="True" />
-                                        <DataGridTextColumn Header="{loc:Tr Cfg.Proj.Col.StepName}" Binding="{Binding Definition.Name}" Width="*" IsReadOnly="True" />
-                                    </DataGrid.Columns>
-                                </DataGrid>
-                            </Grid>
-                        </TabItem>
-
                         <TabItem Header="{loc:Tr Cfg.Proj.StationIpsTab}">
                             <Grid Margin="8,10,8,4">
                                 <Grid.RowDefinitions>
                                     <RowDefinition Height="Auto" />
                                     <RowDefinition Height="*" />
                                 </Grid.RowDefinitions>
-                                <StackPanel Grid.Row="0" Orientation="Horizontal" Margin="0,0,0,8">
-                                    <Button Content="{loc:Tr Common.EnableAll}" Click="OnStationsAllOn" Style="{StaticResource CfgCompactButton}" Margin="0,0,6,0" />
-                                    <Button Content="{loc:Tr Common.DisableAll}" Click="OnStationsAllOff" Style="{StaticResource CfgCompactButton}" />
-                                </StackPanel>
+                                <DockPanel Grid.Row="0" Margin="0,0,0,8">
+                                    <StackPanel DockPanel.Dock="Left" Orientation="Horizontal">
+                                        <Button Content="{loc:Tr Common.EnableAll}" Click="OnStationsAllOn" Style="{StaticResource CfgCompactButton}" Margin="0,0,6,0" />
+                                        <Button Content="{loc:Tr Common.DisableAll}" Click="OnStationsAllOff" Style="{StaticResource CfgCompactButton}" />
+                                    </StackPanel>
+                                    <TextBlock Text="{loc:Tr Cfg.Proj.TxIpHint}" Style="{StaticResource HintTextStyle}"
+                                               VerticalAlignment="Center" Margin="12,0,0,0" />
+                                </DockPanel>
                                 <DataGrid Grid.Row="1" x:Name="StationsConfigGrid" ItemsSource="{Binding Stations}"
                                           HeadersVisibility="Column" GridLinesVisibility="All" RowHeight="26" FontSize="11.5">
                                     <DataGrid.Columns>
                                         <DataGridCheckBoxColumn Header="{loc:Tr Common.On}" Binding="{Binding Enabled, UpdateSourceTrigger=PropertyChanged}" Width="50" />
                                         <DataGridTextColumn Header="{loc:Tr Common.Station}" Binding="{Binding DisplayName}" Width="100" IsReadOnly="True" />
-                                        <DataGridTextColumn Header="ECU IP" Binding="{Binding EcuIp}" Width="*" FontFamily="Consolas" />
-                                        <DataGridTextColumn Header="Agent IP" Binding="{Binding AgentIp}" Width="*" FontFamily="Consolas" />
+                                        <DataGridTextColumn Header="{loc:Tr Cfg.Proj.TxIpP7}" Binding="{Binding TxIpEndP7, UpdateSourceTrigger=PropertyChanged}" Width="*" FontFamily="Consolas" />
+                                        <DataGridTextColumn Header="{loc:Tr Cfg.Proj.TxIpP8}" Binding="{Binding TxIpEndP8, UpdateSourceTrigger=PropertyChanged}" Width="*" FontFamily="Consolas" />
                                     </DataGrid.Columns>
                                 </DataGrid>
                             </Grid>
@@ -1939,32 +1902,125 @@
                                 </DataGrid.Columns>
                             </DataGrid>
                         </TabItem>
-
-                        <TabItem Header="{loc:Tr Cfg.Proj.ProfilePathsTab}">
-                            <ScrollViewer VerticalScrollBarVisibility="Auto" Padding="12">
-                                <StackPanel MaxWidth="720" HorizontalAlignment="Left">
-                                    <TextBlock Text="{loc:Tr Cfg.Proj.DutProfile}" Style="{StaticResource FieldLabelStyle}" FontWeight="SemiBold" />
+                        <TabItem Header="{loc:Tr Cfg.Proj.TuningTab}">
+                            <ScrollViewer VerticalScrollBarVisibility="Auto" Padding="10,10"
+                                          IsEnabled="{Binding IsRunning, Converter={StaticResource InverseBool}}">
+                                <StackPanel x:Name="TuningPanel" Grid.IsSharedSizeScope="True">
                                     <DockPanel Margin="0,0,0,8">
-                                        <Button Content="{loc:Tr Common.Browse}" Click="OnBrowseDutConfig" DockPanel.Dock="Right" Style="{StaticResource CfgCompactButton}" MinWidth="76" Margin="6,0,0,0" />
-                                        <ComboBox ItemsSource="{Binding Profiles}" SelectedItem="{Binding SelectedProfile}" DisplayMemberPath="DisplayName" />
+                                        <Button DockPanel.Dock="Right" Content="{loc:Tr Cfg.Tuning.Reset}" Click="OnTuningResetDefaults" Style="{StaticResource CfgCompactButton}" />
+                                        <TextBlock Text="{loc:Tr Cfg.Tuning.Hint}" Style="{StaticResource HintTextStyle}" TextWrapping="Wrap" VerticalAlignment="Center" Margin="0,0,12,0" />
                                     </DockPanel>
-                                    <TextBox x:Name="DutConfigPathBox" Style="{StaticResource ReadOnlyPathBox}" Margin="0,0,0,14" />
-
-                                    <TextBlock Text="{loc:Tr Cfg.Proj.CycleScript}" Style="{StaticResource FieldLabelStyle}" FontWeight="SemiBold" />
-                                    <DockPanel Margin="0,0,0,14">
-                                        <Button Content="{loc:Tr Common.Clear}" ToolTip="{loc:Tr Cfg.ClearPowerScript}" Click="OnClearPowerScript" DockPanel.Dock="Right" Style="{StaticResource CfgCompactButton}" MinWidth="64" Margin="6,0,0,0" />
-                                        <Button Content="{loc:Tr Common.Browse}" Click="OnBrowseCycleScript" DockPanel.Dock="Right" Style="{StaticResource CfgCompactButton}" MinWidth="76" Margin="6,0,0,0" />
-                                        <TextBox x:Name="CycleScriptBox" Style="{StaticResource ReadOnlyPathBox}" />
-                                    </DockPanel>
-
-                                    <TextBlock Text="{loc:Tr Cfg.Proj.PowerDmmAddr}" Style="{StaticResource FieldLabelStyle}" FontWeight="SemiBold"
-                                               ToolTip="{loc:Tr Cfg.Proj.PowerDmmAddrTip}" />
-                                    <UniformGrid Columns="2">
-                                        <TextBox Text="{Binding PowerSupplyAddress}" FontFamily="Consolas" Margin="0,0,8,0"
-                                                 ToolTip="{loc:Tr Cfg.Proj.PowerAddr}" />
-                                        <TextBox Text="{Binding MeterAddress}" FontFamily="Consolas"
-                                                 ToolTip="{loc:Tr Cfg.Proj.DmmAddr}" />
-                                    </UniformGrid>
+                                    <GroupBox Header="{loc:Tr Cfg.Tuning.GrpRetry}" Margin="0,0,0,10">
+                                        <Grid>
+                                            <Grid.ColumnDefinitions>
+                                                <ColumnDefinition Width="Auto" MinWidth="200" SharedSizeGroup="TuningLabel" />
+                                                <ColumnDefinition Width="180" />
+                                                <ColumnDefinition Width="*" />
+                                            </Grid.ColumnDefinitions>
+                                            <Grid.RowDefinitions>
+                                                <RowDefinition Height="32" />
+                                                <RowDefinition Height="32" />
+                                                <RowDefinition Height="32" />
+                                                <RowDefinition Height="32" />
+                                            </Grid.RowDefinitions>
+                                            <TextBlock Grid.Row="0" Text="{loc:Tr Cfg.Tuning.LvdsMinAttempts}" Style="{StaticResource GridFieldLabelStyle}" />
+                                            <TextBox Grid.Row="0" Grid.Column="1" Text="{Binding Project.Uts.Tuning.LvdsStartMinAttempts}" FontFamily="Consolas" VerticalAlignment="Center" />
+                                            <TextBlock Grid.Row="0" Grid.Column="2" Text="{loc:Tr Cfg.Tuning.LvdsMinAttempts.Hint}" Style="{StaticResource HintTextStyle}" TextWrapping="Wrap" VerticalAlignment="Center" Margin="12,0,0,0" />
+                                            <TextBlock Grid.Row="1" Text="{loc:Tr Cfg.Tuning.LvdsRetryDelay}" Style="{StaticResource GridFieldLabelStyle}" />
+                                            <TextBox Grid.Row="1" Grid.Column="1" Text="{Binding Project.Uts.Tuning.LvdsStartRetryDelayMs}" FontFamily="Consolas" VerticalAlignment="Center" />
+                                            <TextBlock Grid.Row="1" Grid.Column="2" Text="{loc:Tr Cfg.Tuning.LvdsRetryDelay.Hint}" Style="{StaticResource HintTextStyle}" TextWrapping="Wrap" VerticalAlignment="Center" Margin="12,0,0,0" />
+                                            <TextBlock Grid.Row="2" Text="{loc:Tr Cfg.Tuning.AbtSettle}" Style="{StaticResource GridFieldLabelStyle}" />
+                                            <TextBox Grid.Row="2" Grid.Column="1" Text="{Binding Project.Uts.Tuning.AbtCameraSettleMs}" FontFamily="Consolas" VerticalAlignment="Center" />
+                                            <TextBlock Grid.Row="2" Grid.Column="2" Text="{loc:Tr Cfg.Tuning.AbtSettle.Hint}" Style="{StaticResource HintTextStyle}" TextWrapping="Wrap" VerticalAlignment="Center" Margin="12,0,0,0" />
+                                            <TextBlock Grid.Row="3" Text="{loc:Tr Cfg.Tuning.LvdsRestartSettle}" Style="{StaticResource GridFieldLabelStyle}" />
+                                            <TextBox Grid.Row="3" Grid.Column="1" Text="{Binding Project.Uts.Tuning.LvdsRestartSettleMs}" FontFamily="Consolas" VerticalAlignment="Center" />
+                                            <TextBlock Grid.Row="3" Grid.Column="2" Text="{loc:Tr Cfg.Tuning.LvdsRestartSettle.Hint}" Style="{StaticResource HintTextStyle}" TextWrapping="Wrap" VerticalAlignment="Center" Margin="12,0,0,0" />
+                                        </Grid>
+                                    </GroupBox>
+                                    <GroupBox Header="{loc:Tr Cfg.Tuning.GrpIo}" Margin="0,0,0,10">
+                                        <Grid>
+                                            <Grid.ColumnDefinitions>
+                                                <ColumnDefinition Width="Auto" MinWidth="200" SharedSizeGroup="TuningLabel" />
+                                                <ColumnDefinition Width="180" />
+                                                <ColumnDefinition Width="*" />
+                                            </Grid.ColumnDefinitions>
+                                            <Grid.RowDefinitions>
+                                                <RowDefinition Height="32" />
+                                                <RowDefinition Height="32" />
+                                                <RowDefinition Height="32" />
+                                            </Grid.RowDefinitions>
+                                            <TextBlock Grid.Row="0" Text="{loc:Tr Cfg.Tuning.IoPoll}" Style="{StaticResource GridFieldLabelStyle}" />
+                                            <TextBox Grid.Row="0" Grid.Column="1" Text="{Binding Project.Uts.Tuning.IoPollIntervalMs}" FontFamily="Consolas" VerticalAlignment="Center" />
+                                            <TextBlock Grid.Row="0" Grid.Column="2" Text="{loc:Tr Cfg.Tuning.IoPoll.Hint}" Style="{StaticResource HintTextStyle}" TextWrapping="Wrap" VerticalAlignment="Center" Margin="12,0,0,0" />
+                                            <TextBlock Grid.Row="1" Text="{loc:Tr Cfg.Tuning.IoDebounce}" Style="{StaticResource GridFieldLabelStyle}" />
+                                            <TextBox Grid.Row="1" Grid.Column="1" Text="{Binding Project.Uts.Tuning.IoDebounceReads}" FontFamily="Consolas" VerticalAlignment="Center" />
+                                            <TextBlock Grid.Row="1" Grid.Column="2" Text="{loc:Tr Cfg.Tuning.IoDebounce.Hint}" Style="{StaticResource HintTextStyle}" TextWrapping="Wrap" VerticalAlignment="Center" Margin="12,0,0,0" />
+                                            <TextBlock Grid.Row="2" Text="{loc:Tr Cfg.Tuning.MaxRows}" Style="{StaticResource GridFieldLabelStyle}" />
+                                            <TextBox Grid.Row="2" Grid.Column="1" Text="{Binding Project.Uts.Tuning.MaxCycleResultRows}" FontFamily="Consolas" VerticalAlignment="Center" />
+                                            <TextBlock Grid.Row="2" Grid.Column="2" Text="{loc:Tr Cfg.Tuning.MaxRows.Hint}" Style="{StaticResource HintTextStyle}" TextWrapping="Wrap" VerticalAlignment="Center" Margin="12,0,0,0" />
+                                        </Grid>
+                                    </GroupBox>
+                                    <GroupBox Header="{loc:Tr Cfg.Tuning.GrpEth}" Margin="0,0,0,10">
+                                        <Grid>
+                                            <Grid.ColumnDefinitions>
+                                                <ColumnDefinition Width="Auto" MinWidth="200" SharedSizeGroup="TuningLabel" />
+                                                <ColumnDefinition Width="180" />
+                                                <ColumnDefinition Width="*" />
+                                            </Grid.ColumnDefinitions>
+                                            <Grid.RowDefinitions>
+                                                <RowDefinition Height="32" />
+                                                <RowDefinition Height="32" />
+                                                <RowDefinition Height="32" />
+                                                <RowDefinition Height="32" />
+                                                <RowDefinition Height="32" />
+                                                <RowDefinition Height="32" />
+                                                <RowDefinition Height="32" />
+                                                <RowDefinition Height="32" />
+                                            </Grid.RowDefinitions>
+                                            <TextBlock Grid.Row="0" Text="{loc:Tr Cfg.Tuning.DutIp}" Style="{StaticResource GridFieldLabelStyle}" />
+                                            <TextBox Grid.Row="0" Grid.Column="1" Text="{Binding Project.Uts.Tuning.DutIp}" FontFamily="Consolas" VerticalAlignment="Center" />
+                                            <TextBlock Grid.Row="0" Grid.Column="2" Text="{loc:Tr Cfg.Tuning.DutIp.Hint}" Style="{StaticResource HintTextStyle}" TextWrapping="Wrap" VerticalAlignment="Center" Margin="12,0,0,0" />
+                                            <TextBlock Grid.Row="1" Text="{loc:Tr Cfg.Tuning.T1P5}" Style="{StaticResource GridFieldLabelStyle}" />
+                                            <TextBox Grid.Row="1" Grid.Column="1" Text="{Binding Project.Uts.Tuning.T1P5TargetIp}" FontFamily="Consolas" VerticalAlignment="Center" />
+                                            <TextBlock Grid.Row="1" Grid.Column="2" Text="{loc:Tr Cfg.Tuning.T1P5.Hint}" Style="{StaticResource HintTextStyle}" TextWrapping="Wrap" VerticalAlignment="Center" Margin="12,0,0,0" />
+                                            <TextBlock Grid.Row="2" Text="{loc:Tr Cfg.Tuning.T1P6}" Style="{StaticResource GridFieldLabelStyle}" />
+                                            <TextBox Grid.Row="2" Grid.Column="1" Text="{Binding Project.Uts.Tuning.T1P6TargetIp}" FontFamily="Consolas" VerticalAlignment="Center" />
+                                            <TextBlock Grid.Row="2" Grid.Column="2" Text="{loc:Tr Cfg.Tuning.T1P6.Hint}" Style="{StaticResource HintTextStyle}" TextWrapping="Wrap" VerticalAlignment="Center" Margin="12,0,0,0" />
+                                            <TextBlock Grid.Row="3" Text="{loc:Tr Cfg.Tuning.ProbeInterval}" Style="{StaticResource GridFieldLabelStyle}" />
+                                            <TextBox Grid.Row="3" Grid.Column="1" Text="{Binding Project.Uts.Tuning.EthProbeIntervalSec}" FontFamily="Consolas" VerticalAlignment="Center" />
+                                            <TextBlock Grid.Row="3" Grid.Column="2" Text="{loc:Tr Cfg.Tuning.ProbeInterval.Hint}" Style="{StaticResource HintTextStyle}" TextWrapping="Wrap" VerticalAlignment="Center" Margin="12,0,0,0" />
+                                            <TextBlock Grid.Row="4" Text="{loc:Tr Cfg.Tuning.ProbeTimeout}" Style="{StaticResource GridFieldLabelStyle}" />
+                                            <TextBox Grid.Row="4" Grid.Column="1" Text="{Binding Project.Uts.Tuning.EthProbeTimeoutMs}" FontFamily="Consolas" VerticalAlignment="Center" />
+                                            <TextBlock Grid.Row="4" Grid.Column="2" Text="{loc:Tr Cfg.Tuning.ProbeTimeout.Hint}" Style="{StaticResource HintTextStyle}" TextWrapping="Wrap" VerticalAlignment="Center" Margin="12,0,0,0" />
+                                            <TextBlock Grid.Row="5" Text="{loc:Tr Cfg.Tuning.PingTimeout}" Style="{StaticResource GridFieldLabelStyle}" />
+                                            <TextBox Grid.Row="5" Grid.Column="1" Text="{Binding Project.Uts.Tuning.EthPingTimeoutMs}" FontFamily="Consolas" VerticalAlignment="Center" />
+                                            <TextBlock Grid.Row="5" Grid.Column="2" Text="{loc:Tr Cfg.Tuning.PingTimeout.Hint}" Style="{StaticResource HintTextStyle}" TextWrapping="Wrap" VerticalAlignment="Center" Margin="12,0,0,0" />
+                                            <TextBlock Grid.Row="6" Text="{loc:Tr Cfg.Tuning.TxOctet}" Style="{StaticResource GridFieldLabelStyle}" />
+                                            <TextBox Grid.Row="6" Grid.Column="1" Text="{Binding Project.Uts.Tuning.TxNicOctetStart}" FontFamily="Consolas" VerticalAlignment="Center" />
+                                            <TextBlock Grid.Row="6" Grid.Column="2" Text="{loc:Tr Cfg.Tuning.TxOctet.Hint}" Style="{StaticResource HintTextStyle}" TextWrapping="Wrap" VerticalAlignment="Center" Margin="12,0,0,0" />
+                                            <TextBlock Grid.Row="7" Text="{loc:Tr Cfg.Tuning.VlanOctet}" Style="{StaticResource GridFieldLabelStyle}" />
+                                            <TextBox Grid.Row="7" Grid.Column="1" Text="{Binding Project.Uts.Tuning.VlanNicOctetStarts}" FontFamily="Consolas" VerticalAlignment="Center" />
+                                            <TextBlock Grid.Row="7" Grid.Column="2" Text="{loc:Tr Cfg.Tuning.VlanOctet.Hint}" Style="{StaticResource HintTextStyle}" TextWrapping="Wrap" VerticalAlignment="Center" Margin="12,0,0,0" />
+                                        </Grid>
+                                    </GroupBox>
+                                    <GroupBox Header="{loc:Tr Cfg.Tuning.GrpScreen}" Margin="0,0,0,10">
+                                        <Grid>
+                                            <Grid.ColumnDefinitions>
+                                                <ColumnDefinition Width="Auto" MinWidth="200" SharedSizeGroup="TuningLabel" />
+                                                <ColumnDefinition Width="180" />
+                                                <ColumnDefinition Width="*" />
+                                            </Grid.ColumnDefinitions>
+                                            <Grid.RowDefinitions>
+                                                <RowDefinition Height="32" />
+                                                <RowDefinition Height="32" />
+                                            </Grid.RowDefinitions>
+                                            <TextBlock Grid.Row="0" Text="{loc:Tr Cfg.Tuning.ScreenRefresh}" Style="{StaticResource GridFieldLabelStyle}" />
+                                            <TextBox Grid.Row="0" Grid.Column="1" Text="{Binding Project.Uts.Tuning.ScreenRefreshSec}" FontFamily="Consolas" VerticalAlignment="Center" />
+                                            <TextBlock Grid.Row="0" Grid.Column="2" Text="{loc:Tr Cfg.Tuning.ScreenRefresh.Hint}" Style="{StaticResource HintTextStyle}" TextWrapping="Wrap" VerticalAlignment="Center" Margin="12,0,0,0" />
+                                            <CheckBox Grid.Row="1" Grid.ColumnSpan="2" Content="{loc:Tr Cfg.Tuning.ScreenCurrentRun}" IsChecked="{Binding Project.Uts.Tuning.ScreenOnlyCurrentRun}" VerticalAlignment="Center" />
+                                            <TextBlock Grid.Row="1" Grid.Column="2" Text="{loc:Tr Cfg.Tuning.ScreenCurrentRun.Hint}" Style="{StaticResource HintTextStyle}" TextWrapping="Wrap" VerticalAlignment="Center" Margin="12,0,0,0" />
+                                        </Grid>
+                                    </GroupBox>
                                 </StackPanel>
                             </ScrollViewer>
                         </TabItem>
@@ -1993,7 +2049,7 @@
                             <TextBlock Text="{loc:Tr Common.OK}" FontWeight="SemiBold" Foreground="White" />
                         </StackPanel>
                     </Button>
-                    <Button Content="{loc:Tr Common.EXIT}" IsCancel="True" Style="{StaticResource CfgHeaderButton}"
+                    <Button Content="{loc:Tr Common.Cancel}" IsCancel="True" Style="{StaticResource CfgHeaderButton}"
                             Height="30" MinWidth="88" FontWeight="SemiBold" Foreground="{StaticResource FieldLabelBrush}" Margin="0" />
                 </StackPanel>
             </Grid>

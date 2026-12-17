@@ -44,6 +44,57 @@ public partial class MainViewModel
     internal FigKeyTestSuite.Core.Comm.Rsu.LxiRsuClient ActiveDisplayRsu =>
         IsDv ? (StationHub(SelectedStation)?.Rsu ?? _stationManager?.Stations.FirstOrDefault()?.Hub.Rsu ?? Hub.Rsu) : Hub.Rsu;
 
+    /// <summary>RSU 机箱窗口用到的主界面状态。</summary>
+    internal FigKeyTestSuite.App.Views.RsuChassisContext CreateRsuChassisContext() => new()
+    {
+        Rsu = () => ActiveDisplayRsu,
+        IsRunning = () => IsRunning || IsShuttingDown,
+        IsAdmin = () => AdminSession.IsAuthenticated,
+        IsSimulation = () => IsSimulationActive,
+        Bench = () => CurrentBench,
+        VciBindings = RsuChassisVciBindings,
+        RunStateSource = this,
+    };
+
+    /// <summary>中盛继电器 IO 窗口用到的主界面状态（串口设置取自工程「测试/休眠输入」）。</summary>
+    internal FigKeyTestSuite.App.Views.ZhongshengIoContext CreateZhongshengIoContext() => new()
+    {
+        Settings = () => Project.Uts is { } uts
+            ? new FigKeyTestSuite.App.Views.ZhongshengIoSettings(uts.SleepIoEnabled, uts.SleepIoPort, uts.SleepIoBaudRate, uts.SleepIoSlaveId,
+                uts.SleepIoInputAddress, uts.SleepIoWorkWhenHigh)
+            : new FigKeyTestSuite.App.Views.ZhongshengIoSettings(false, "COM30", 9600, 1, 0, true),
+        IsRunning = () => IsRunning || IsShuttingDown,
+        IsAdmin = () => AdminSession.IsAuthenticated,
+        IsSimulation = () => IsSimulationActive,
+        StateSource = this,
+    };
+
+    /// <summary>工位用到的 FKVCI CAN / LIN 通道：台架配置的工位 CAN 列表和 LIN，加上工程里的工位绑定（去重）。</summary>
+    private IEnumerable<(int StationIndex, string Role, string Channel)> RsuChassisVciBindings()
+    {
+        var seen = new HashSet<(int, string, string)>();
+        var list = new List<(int, string, string)>();
+        void Add(int station, string role, string? channel)
+        {
+            var name = (channel ?? "").Trim();
+            if (name.Length > 0 && seen.Add((station, role, name.ToUpperInvariant()))) list.Add((station, role, name));
+        }
+        var bench = CurrentBench;
+        for (var i = 0; i < bench.Stations.Count; i++)
+        {
+            if (bench.Stations[i] is not { } station) continue;
+            for (var k = 0; k < station.CanChannels.Count; k++) Add(i, $"CAN{k + 1}", station.CanChannels[k]);
+            Add(i, "LIN", station.LinChannel);
+        }
+        foreach (var binding in Project.Uts.StationBindings)
+        {
+            Add(binding.StationIndex, "CAN1", binding.Can1Channel);
+            Add(binding.StationIndex, "CAN2", binding.Can2Channel);
+            Add(binding.StationIndex, "LIN", binding.LinChannel);
+        }
+        return list;
+    }
+
     public bool IsDv => Project.TestKind == TestKind.DV;
     public bool IsSingleDut => !IsDv;
 
@@ -55,11 +106,12 @@ public partial class MainViewModel
     {
         if (IsRunning || (Project.TestKind == kind && _script is not null)) return;
         var profile = SelectedProfile ?? Profiles.First();
-        await LoadScriptAsync(DefaultScriptPath(profile, kind), remember: false);
+        await LoadScriptAsync(EnsureDefaultScript(profile, kind), remember: false);
     }
 
     private void NotifyTestKindChanged()
     {
+        if (IsSingleDut && SelectedTab is > 0 and <= StationTabIndex) SelectedTab = DefaultTab;
         OnPropertyChanged(nameof(IsDv));
         RefreshSingleDutConnectionStatus();
         OnPropertyChanged(nameof(IsSingleDut));
@@ -81,15 +133,19 @@ public partial class MainViewModel
         SingleTraceRows.Clear();
         _singleTraceRowCounter = 0;
         SelectedResult = null;
-        PassCount = FailCount = WarnCount = 0;
+        PassCount = FailCount = WarnCount = StepWarningCount = 0;
         OverallText = "—";
         BatchPercent = 0;
         BatchPercentText = "0%";
         BatchProgressText = Loc.T("Status.Ready");
+        TestStartText = EstimatedEndText = StepRemainingTimeText = "—";
+        CurrentStepCounterText = "0 / 0";
+        ClearActiveRunningStep();
+        ResetLiveTelemetry(pollSensors: false);
         RunInfoText = "";
-        CurrentItemText = "";
         _lastRun = null;
         _lastBatchRuns.Clear();
+        _screenDisplaySince = TruncateToSeconds(DateTime.Now);
     }
 
     /// <summary>把测试树当前的勾选状态写回工程。</summary>
@@ -142,17 +198,19 @@ public partial class MainViewModel
                 var manager = _stationManager ??= CreateStationManager();
                 foreach (var runtime in manager.Stations) runtime.Hub.Bench = _bench;
                 _stationManagerProject = Project;
-                Project.UseSimulation = AllowCliSimulation;
+                Project.UseSimulation = IsSimulationActive;
                 var project = Project.Clone();
-                project.UseSimulation = AllowCliSimulation;
+                project.UseSimulation = IsSimulationActive;
                 await Task.Run(() => manager.PrepareAsync(profile, project));
                 if (generation != Volatile.Read(ref _runtimeGeneration)) return;
 
-                var key = $"{profile.Id}|{project.Instruments.Enabled}";
+                var key = $"{profile.Id}|{project.Instruments.Enabled}|{project.UseSimulation}";
                 if (key != _stationsReadyKey)
                 {
                     _stationsReadyKey = key;
-                    Info("INFO", $"Six DV/PV stations ready for hardware testing. Shared power supply: {(manager.Bench.HasPowerSupply ? "configured" : "disabled. Step 1 power-on and Step 10 current logging require a configured supply.")}");
+                    Info("INFO", project.UseSimulation
+                        ? "Six DV/PV stations ready for simulation."
+                        : $"Six DV/PV stations ready for hardware testing. Shared power supply: {(manager.Bench.HasPowerSupply ? "configured" : "disabled. Step 1 power-on and Step 10 current logging require a configured supply.")}");
                 }
             }
             catch (Exception e)
@@ -223,7 +281,7 @@ public partial class MainViewModel
         _runStations = new List<StationViewModel>();
         foreach (var config in Project.Stations)
         {
-            var station = new StationViewModel(config);
+            var station = new StationViewModel(config, () => Project.Uts);
             station.EnabledChanged += OnStationEnabledChanged;
             station.EcuIpChanged += OnStationEcuIpChanged;
             station.ConfigChanged += OnStationConfigChanged;
@@ -238,9 +296,9 @@ public partial class MainViewModel
         OnStationEcuIpChanged();
     }
 
-    internal void ApplyStationSteps(IReadOnlyList<TestItemDefinition> steps)
+    internal void ApplyStationSteps(IReadOnlyList<TestItemDefinition> steps, bool resetBatch = true)
     {
-        foreach (var station in Stations) station.SetSteps(steps);
+        foreach (var station in Stations) station.SetSteps(steps, resetBatch);
         StationMatrix.Clear();
         for (var rowIdx = 0; rowIdx < steps.Count; rowIdx++)
         {
@@ -354,11 +412,14 @@ public partial class MainViewModel
         }
         foreach (var grp in FunctionGroups) { grp.IsCurrent = false; grp.RuntimeBadge = ""; }
         foreach (var grp in SidebarFunctionGroups) { grp.IsCurrent = false; grp.RuntimeBadge = ""; }
+        ClearActiveRunningStep();
+        CurrentStepCounterText = station?.StepCounter ?? "—";
         if (_cycleState is not null)
             SyncCycleUiToSidebar(station, forceScroll: true);
         else if (station is { IsBusy: true } && !string.IsNullOrEmpty(station.CurrentItemId) &&
-                 FindSidebarLeafNode(station.CurrentItemId) is { Parent: not null } curNode)
+                 FindSidebarLeafNode(station.CurrentItemId) is { Parent: not null, Definition: not null } curNode)
         {
+            UpdateActiveRunningStep(station.DisplayName, curNode.Definition);
             curNode.Parent.IsExpanded = true;
             curNode.Parent.IsCurrent = true;
             SidebarGroupActivated?.Invoke(curNode.Parent);
@@ -369,14 +430,10 @@ public partial class MainViewModel
             foreach (var row in station.Results) Results.Add(row);
         SelectedResult = Results.LastOrDefault();
         if (station?.LastRun is { } stRun) _lastRun = stRun;
-        if (!IsRunning || string.IsNullOrEmpty(ActiveRunningModule))
+        if (!IsRunning && !string.IsNullOrEmpty(station?.LastRun?.PersistenceError))
         {
-            var idleText = station is { } activeStation &&
-                           !string.IsNullOrEmpty(activeStation.LastRun?.PersistenceError)
-                ? $"{activeStation.DisplayName}：{activeStation.CurrentStep}"
-                : "";
-            CurrentItemText = idleText;
-            CurrentItemToolTip = idleText;
+            CurrentItemText = $"{station.DisplayName}：{station.CurrentStep}";
+            CurrentItemToolTip = CurrentItemText;
         }
 
         Monitor.SelectChannel(station?.Index ?? 0, StationHub(station) ?? Hub, station?.DisplayName ?? "Module 1");
@@ -391,7 +448,8 @@ public partial class MainViewModel
     private int _currentStationRound = 1;
 
     private async Task<IReadOnlyList<RunRecord>> RunStationsRoundAsync(StationManager manager, ProductProfile profile,
-        IReadOnlyList<TestItemDefinition> sequence, CancellationToken ct, TestCycle? cycle, StationViewModel? stationTarget)
+        IReadOnlyList<TestItemDefinition> sequence, CancellationToken ct, TestCycle? cycle, StationViewModel? stationTarget,
+        StationManager.DvBatch? stationBatch, Action onStationsStarting)
     {
         _currentStationRound = cycle?.Round ?? Math.Max(1, _batchRound);
         foreach (var s in _runStations)
@@ -411,7 +469,9 @@ public partial class MainViewModel
             var project = CreateRunProjectSnapshot();
             if (stationTarget is not null)
                 return [await Task.Run(() => manager.RunStationItemsAsync(profile, project, stationTarget.Index, sequence, ct), CancellationToken.None)];
-            return await Task.Run(() => manager.RunDvAsync(profile, project, sequence, ct, cycle), CancellationToken.None);
+            if (stationBatch is not null)
+                return await Task.Run(() => stationBatch.RunRoundAsync(profile, project, sequence, ct, cycle, onStationsStarting), CancellationToken.None);
+            return await Task.Run(() => manager.RunDvAsync(profile, project, sequence, ct, cycle, onStationsStarting), CancellationToken.None);
         }
         finally
         {
@@ -436,14 +496,15 @@ public partial class MainViewModel
         if (!ReferenceEquals(manager, _stationManager)) return;
         var station = Stations[index];
         station.OnItemStarted(item);
-        UpdateActiveRunningStep(station.DisplayName, item);
         if (!ReferenceEquals(station, SelectedStation)) return;
+        UpdateActiveRunningStep(station.DisplayName, item);
         OnItemStarted(item);
     }
 
     private void OnStationItemFinished(StationManager manager, int index, TestItemDefinition item, TestResult result)
     {
         if (!ReferenceEquals(manager, _stationManager)) return;
+        if (result.Status == TestStatus.Warn) StepWarningCount++;
         var station = Stations[index];
         var row = station.OnItemFinished(item, result, _currentStationRound,
             fallbackVolt: EffectiveTraceVolt(),
@@ -453,13 +514,17 @@ public partial class MainViewModel
         if (!string.IsNullOrEmpty(mis)) station.Mis = mis;
         _activeRunLog?.RecordItem(index, item, result, _currentStationRound, CurrentEnvironmentReading(index));
         Monitor.RecordTestResult(index, item, result, EffectiveTraceVolt(), EffectiveTraceTempC());
-        if (ReferenceEquals(station, SelectedStation) || index == 0)
+        var finishedLvType = item.Params.GetString("lv_type");
+        if (finishedLvType.Equals("EthP7", StringComparison.OrdinalIgnoreCase))
+            station.EthTxOnline = result.Status == TestStatus.Pass;
+        else if (finishedLvType.Equals("TSNR1", StringComparison.OrdinalIgnoreCase) && result.Status == TestStatus.Error)
+            station.EthT1P5Online = false;
+        else if (finishedLvType.Equals("TSNR2", StringComparison.OrdinalIgnoreCase) && result.Status == TestStatus.Error)
+            station.EthT1P6Online = false;
+        if (ReferenceEquals(station, SelectedStation))
         {
             UpdateLiveTelemetryFromResult(result);
             _ = PollLiveTelemetryAsync();
-        }
-        if (ReferenceEquals(station, SelectedStation))
-        {
             if (FindSidebarLeafNode(item.Id) is { } node)
             {
                 node.Status = result.Status;
@@ -482,7 +547,9 @@ public partial class MainViewModel
         if (ReferenceEquals(station, SelectedStation))
         {
             _lastRun = run;
-            CurrentItemText = string.IsNullOrEmpty(run.PersistenceError) ? "" : station.CurrentStep;
+            ClearActiveRunningStep();
+            if (!string.IsNullOrEmpty(run.PersistenceError))
+                CurrentItemText = CurrentItemToolTip = station.CurrentStep;
         }
         UpdateStationAggregate();
     }
@@ -502,14 +569,20 @@ public partial class MainViewModel
         var fail = run.Count(s => s.Overall is "FAIL" or "ERROR" or "ABORT");
         var unsaved = run.Count(s => !string.IsNullOrEmpty(s.LastRun?.PersistenceError));
         var other = run.Count - pass - fail - busy;
-        StationSummary = FigKeyTestSuite.App.Localization.Loc.F("Status.EnabledStationsRound", enabledCount, Stations.Count, pass, fail) +
+        var summary = Loc.F(ShowingPowerProgress ? "Status.EnabledStationsBatch" : "Status.EnabledStationsRound",
+                          enabledCount, Stations.Count, pass, fail) +
                          (unsaved > 0 ? $" · {FigKeyTestSuite.App.Localization.Loc.F("Status.UnsavedRuns", unsaved)}" : "") +
                          (other > 0 ? $" · {Loc.F("Status.WarnSkipCount", other)}" : "") + $" · {Loc.F("Status.RunningCount", busy)}";
-        if (!IsDv) return;
+        if (!IsDv)
+        {
+            StationSummary = summary;
+            return;
+        }
         // 顶部 / 底部 PASS·FAIL·WARN 显示各工位每轮的最终结果次数之和，不是测试项条数
         PassCount = run.Sum(s => s.FinalPassCount);
         FailCount = run.Sum(s => s.FinalFailCount);
         WarnCount = run.Sum(s => s.FinalWarnCount);
+        StationSummary = summary + Loc.F("Status.CumulativeStationRuns", PassCount, FailCount, WarnCount);
     }
 
     private void SetInjection(FaultInjection? injection, bool on)

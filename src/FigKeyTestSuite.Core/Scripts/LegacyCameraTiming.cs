@@ -15,16 +15,15 @@ namespace FigKeyTestSuite.Core.Scripts
         int Height,
         int FramesPerSecond)
     {
-        private const int SupportedWidth = 1920;
-        private const int SupportedHeight = 1080;
-        private const int SupportedFramesPerSecond = 30;
-
         private static readonly Regex CommandPattern = new Regex(
-            @"^8676CamSettingJ([56])_CH([12])\[([0-9]+)_([0-9]+)_([0-9]+)_([0-9]+)_([0-9]+)\]$",
+            @"^867[68]CamSettingJ([56])_CH([12])\[([0-9]+)_([0-9]+)_([0-9]+)_([0-9]+)_([0-9]+)\]$",
             RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.Compiled);
 
+        private static bool IsSupportedTiming(int width, int height, int fps) =>
+            (width, height, fps) is (1920, 1080, 30) or (1920, 1080, 60) or (1920, 2160, 30);
+
         /// <summary>
-        /// 解析单条 8676CamSetting 脚本命令。
+        /// 解析单条 8676CamSetting / 8678CamSetting 脚本命令。
         /// </summary>
         public static LegacyCameraTiming Parse(string command)
         {
@@ -59,12 +58,10 @@ namespace FigKeyTestSuite.Core.Scripts
                     $"Script channel {zeroBasedChannel} does not match CH{physicalChannel} in command: '{command}'.");
             }
 
-            if (width != SupportedWidth ||
-                height != SupportedHeight ||
-                framesPerSecond != SupportedFramesPerSecond)
+            if (!IsSupportedTiming(width, height, framesPerSecond))
             {
                 throw new FormatException(
-                    $"Unsupported timing {width}x{height}@{framesPerSecond}; only 1920x1080@30 is supported.");
+                    $"Unsupported timing {width}x{height}@{framesPerSecond}; only 1920x1080@30, 1920x1080@60, and 1920x2160@30 are supported.");
             }
 
             return new LegacyCameraTiming(
@@ -124,9 +121,16 @@ namespace FigKeyTestSuite.Core.Scripts
 
         internal byte[] BuildSetFrame()
         {
-            // The legacy controller uses these porch and sync values for 1920×1080@30.
+            // Verified against live LabVIEW LvdsLog captures for 1920×1080@30 (8676),
+            // 1920×1080@60 (8678 CH1), and 1920×2160@30 (8678 CH2): all share the same
+            // porch/sync/polarity values (HFP=88, HSW=44, HBP=148, HPol=1, VFP=4, VSW=5, VBP=36, VPol=1).
             var frame = Convert.FromHexString("1B000000510201800738041E58002C009400010400050024000168");
             frame[6] = checked((byte)Channel);
+            frame[7] = (byte)(Width & 0xFF);
+            frame[8] = (byte)((Width >> 8) & 0xFF);
+            frame[9] = (byte)(Height & 0xFF);
+            frame[10] = (byte)((Height >> 8) & 0xFF);
+            frame[11] = checked((byte)FramesPerSecond);
             frame[^1] = Checksum(frame.AsSpan(0, frame.Length - 1));
             return frame;
         }

@@ -387,6 +387,10 @@ public sealed class RunRecord
     public bool Aborted { get; set; }
     public List<TestResult> Results { get; set; } = new();
 
+    /// <summary>自动测试中已勾选、因缺少台架资料而无法执行的步骤数。</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public int UnavailableSteps { get; set; }
+
     [JsonIgnore] public int PassCount => Results.Count(r => r.Status == TestStatus.Pass);
     [JsonIgnore] public int FailCount => Results.Count(r => r.Status is TestStatus.Fail or TestStatus.Error);
     [JsonIgnore] public int WarnCount => Results.Count(r => r.Status == TestStatus.Warn);
@@ -394,6 +398,7 @@ public sealed class RunRecord
     [JsonIgnore] public string Overall => Aborted || FailCount > 0 ? "FAIL"
         : Results.Count == 0 ? "N/A"
         : Results.All(r => r.Status == TestStatus.Skipped) ? "SKIP"
+        : UnavailableSteps > 0 ? "PARTIAL"
         : Mode == RunMode.Selected && Station.Length > 0 && WarnCount > 0 ? "WARN" : "PASS";
 
     /// <summary>结果库写入失败的原因。不是测量值，不参与 <see cref="Overall"/>。</summary>

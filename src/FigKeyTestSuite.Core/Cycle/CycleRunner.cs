@@ -33,6 +33,8 @@ public sealed partial class CycleSequences
     private static partial Regex QuiescentRegex();
 
     public string PrepareSheet { get; init; } = "";
+    /// <summary>普通序列的 Initial 分组在每个工位的首个工作阶段执行一次。</summary>
+    public bool PrepareOncePerBatch { get; init; }
     public string SleepSheet { get; init; } = "";
     /// <summary>休眠表里从哪一行开始是重复执行的部分（静态电流测量）；0 表示没有重复部分。</summary>
     public int SleepRepeatRow { get; init; }
@@ -75,7 +77,15 @@ public sealed partial class CycleSequences
                 throw new ScriptFormatException($"The prepare sheet '{prepareSheet}' is not a step sheet in {script.Name}, or it is already enabled in TestGroup");
             steps.AddRange(prepare.Select(i => new CyclePlanStep(CycleStage.Prepare, i)));
         }
-        steps.AddRange(work.Select(i => new CyclePlanStep(CycleStage.Work, i, selected?.Invoke(i) ?? i.DefaultSelected)));
+        // 普通序列的 Initial 位于主表内。原台架工作簿仍由单独的准备表决定供电阶段行为。
+        var inlineInitial = !script.IsOriginalWorkbook && prepareSheet.Length == 0;
+        foreach (var item in work)
+        {
+            var stage = inlineInitial && string.Equals(item.Group, "Initial", StringComparison.OrdinalIgnoreCase)
+                ? CycleStage.Prepare : CycleStage.Work;
+            steps.Add(new CyclePlanStep(stage, item, selected?.Invoke(item) ?? item.DefaultSelected));
+        }
+        var once = inlineInitial && steps.Any(s => s.Stage == CycleStage.Prepare);
         var repeatRow = 0;
         if (sleepSheet.Length > 0)
         {
@@ -89,7 +99,11 @@ public sealed partial class CycleSequences
                 steps.Add(new CyclePlanStep(repeat ? CycleStage.SleepRepeat : CycleStage.SleepEnter, item));
             }
         }
-        return new CycleSequences { PrepareSheet = prepareSheet, SleepSheet = sleepSheet, SleepRepeatRow = repeatRow, Steps = steps };
+        return new CycleSequences
+        {
+            PrepareSheet = once ? "Initial" : prepareSheet, PrepareOncePerBatch = once,
+            SleepSheet = sleepSheet, SleepRepeatRow = repeatRow, Steps = steps
+        };
     }
 }
 
@@ -134,6 +148,18 @@ public sealed class CycleOptions
     public int CanDeviceIndex { get; set; } = 9;
     /// <summary>TDMS 环境采样周期（毫秒），默认 2000ms。</summary>
     public int TdmsSampleIntervalMs { get; set; } = 2000;
+    /// <summary>
+    /// 测试/休眠切换信号（如中盛 IO 的 DI1）；为 null 表示按循环表的 Dwell 定时切换阶段。
+    /// 启用后每个阶段先等信号进入该阶段的 Work 状态（ON = 测试，OFF = 休眠）再开始；
+    /// 信号变为另一状态时，各工位跑完当前步骤即结束本阶段。下一阶段 Work 状态相同时，本阶段仍按 Dwell 定时结束。
+    /// </summary>
+    public IWorkSleepSignal? WorkSleepSignal { get; set; }
+    /// <summary>切换信号的轮询周期。</summary>
+    public TimeSpan WorkSleepPollInterval { get; set; } = TimeSpan.FromMilliseconds(500);
+    /// <summary>连续读到几次相同的新电平才认定切换（防抖）。</summary>
+    public int WorkSleepDebounceReads { get; set; } = 2;
+    /// <summary>测试开始时首次读取切换信号的最长重试时间，超时则不开始测试。</summary>
+    public TimeSpan WorkSleepStartTimeout { get; set; } = TimeSpan.FromSeconds(10);
 }
 
 /// <summary>界面显示用的当前阶段。</summary>
@@ -143,6 +169,8 @@ public sealed record CyclePhaseState(int Round, int TotalRounds, int PhaseIndex,
     public long StartedTimestamp { get; init; }
     /// <summary>按时间倍率缩放后的实际驻留时长。</summary>
     public TimeSpan EffectiveDwell { get; init; }
+    /// <summary>本阶段由测试/休眠切换信号结束，没有固定的结束时刻。</summary>
+    public bool InputControlled { get; init; }
 }
 
 /// <summary>执行过的一个阶段（验证阶段顺序和切换时刻用）。</summary>
@@ -195,12 +223,25 @@ public sealed class CycleSummary
     /// <summary>
     /// 总体结论。有步骤因缺资料没有执行或阶段首遍必需步骤未跑完时，全部通过也只算 PARTIAL，不报 PASS。
     /// </summary>
-    public string Overall => Error.Length > 0 ? "ERROR" : Aborted ? "ABORT" : FailSteps > 0 ? "FAIL"
-        : PassSteps == 0 ? (WarnSteps > 0 ? "WARN" : "N/A")
-        : (NotExecutedSteps > 0 || IncompletePhases > 0) ? "PARTIAL" : "PASS";
+    public string Overall => Verdict(PassSteps, FailSteps, WarnSteps, IncompletePhases);
+
+    /// <summary>工位按自身的步骤和未完成阶段判定。批次错误、中止和共用的缺资料步骤仍对所有工位生效。</summary>
+    public string StationVerdict(int index)
+    {
+        var totals = Stations.FirstOrDefault(s => s.Index == index);
+        return Verdict(totals?.Pass ?? 0, totals?.Fail ?? 0, totals?.Warn ?? 0, totals?.IncompletePhases ?? 0);
+    }
+
+    private string Verdict(int pass, int fail, int warn, int incomplete) =>
+        Error.Length > 0 ? "ERROR" : Aborted ? "ABORT" : fail > 0 ? "FAIL"
+        : pass == 0 ? (warn > 0 ? "WARN" : "N/A")
+        : (NotExecutedSteps > 0 || incomplete > 0) ? "PARTIAL" : "PASS";
 }
 
-public sealed record CycleStationTotals(int Index, int Pass, int Fail, int Warn, int Skip);
+public sealed record CycleStationTotals(int Index, int Pass, int Fail, int Warn, int Skip)
+{
+    public int IncompletePhases { get; init; }
+}
 public sealed record CycleUnavailableStep(string Id, string Stage, string Sheet, int Row, string Need, string Reason, bool Selected);
 
 /// <summary>
@@ -253,8 +294,9 @@ public sealed class CycleRunner
         CycleOptions options, CancellationToken ct = default)
     {
         if (stations.Count == 0) throw new TestSetupException("Enable at least one station");
-        if (options.Rounds < 1) throw new TestSetupException("The number of rounds must be at least 1");
-        if (options.StartRound < 1 || options.StartRound > options.Rounds)
+        if (options.Rounds < 0 || (options.Rounds == 0 && options.WorkSleepSignal is null))
+            throw new TestSetupException("The number of rounds must be at least 1 (0 = unlimited is only allowed with a work/sleep input)");
+        if (options.StartRound < 1 || (options.Rounds > 0 && options.StartRound > options.Rounds))
             throw new TestSetupException($"Start cycle ({options.StartRound}) must be between 1 and total cycles ({options.Rounds})");
         if (!(options.TimeScale >= 1) || !double.IsFinite(options.TimeScale)) throw new TestSetupException("The time scale must be 1 or greater");
         if (options.TimeScale > 1 && stations.Any(s => !s.Hub.Simulated))
@@ -276,7 +318,7 @@ public sealed class CycleRunner
         }).ToArray();
         var summary = new CycleSummary
         {
-            RoundsPlanned = options.Rounds - options.StartRound + 1,
+            RoundsPlanned = options.Rounds > 0 ? options.Rounds - options.StartRound + 1 : 0,
             Started = started,
             NotExecutedSteps = unavailable.Length,
             UnavailableSteps = unavailable,
@@ -300,7 +342,7 @@ public sealed class CycleRunner
         using var busSub = log.AttachStations(stations, (uint)_profile.Diag.CanRequestId, (uint)_profile.Diag.CanResponseId);
         if (options.SaveTdms)
             log.StartTdmsSampling(options.Environment ?? (() => EnvironmentReading.Missing), options.TdmsSampleIntervalMs);
-        Write("INFO", $"===== Cycle test started: {options.Rounds} round(s) ({options.RoundsSource}), {phases.Count} phases per round, " +
+        Write("INFO", $"===== Cycle test started: {(options.Rounds > 0 ? $"{options.Rounds} round(s)" : "unlimited rounds")} ({options.RoundsSource}), {phases.Count} phases per round, " +
                       $"{Minutes(plan.RoundDwell)} min per round{(scale > 1 ? $", time scale {scale:0.###}x (simulation)" : "")}, {stations.Count} station(s) =====");
         Write("INFO", $"Log directory: {log.Directory}");
         if (scriptTrace.Length > 0) Write("INFO", scriptTrace);
@@ -310,11 +352,12 @@ public sealed class CycleRunner
         var clock = Stopwatch.StartNew();
         var prepared = new HashSet<int>();
         var stationCounts = stations.ToDictionary(station => station.Index, _ => new int[4]); // pass, fail, warn, skip
+        var incompleteByStation = stations.ToDictionary(station => station.Index, _ => 0);
         var stationResults = stations.ToDictionary(station => station.Index, _ => new List<TestResult>());
-        var incompletePhases = 0;
         var declaredLines = plan.DeclaredLines.Count > 0 ? plan.DeclaredLines : BenchConfig.SupplyLines;
         PowerCyclePhase? lastPhase = null;
         var supplyStarted = false;
+        WorkSleepMonitor? signal = null;
         var canErrorHandlers = new List<(CycleStation Station, Action<string> Handler)>(stations.Count);
         var figKeyContexts = new Dictionary<int, TestContext>();
         foreach (var station in stations)
@@ -337,22 +380,51 @@ public sealed class CycleRunner
                     await compatibility.PrepareAsync(ct, activeKeys).ConfigureAwait(false);
                 }
             }
+            if (options.WorkSleepSignal is { } source)
+            {
+                signal = new WorkSleepMonitor(source, options.WorkSleepPollInterval, options.WorkSleepDebounceReads, (level, message) => Write(level, message));
+                await signal.StartAsync(options.WorkSleepStartTimeout, ct).ConfigureAwait(false);
+            }
             var allTestStopped = false;
-            for (var round = options.StartRound; round <= options.Rounds; round++)
+            for (var round = options.StartRound; options.Rounds == 0 || round <= options.Rounds; round++)
             {
                 var roundStartElapsed = clock.Elapsed;
-                for (var index = 0; index < phases.Count; index++)
+                // 本轮依次执行的阶段。计划要求开始时按信号当前状态进入、而第一阶段与信号不一致时（IO 模式开始时读到休眠），
+                // 在第 1 轮最前面插入与信号一致的阶段：先跑准备步骤（Initial）唤醒，再进入该阶段，不空等信号。
+                var roundPhases = phases.Select(p => (Phase: p, Lead: false)).ToList();
+                if (round == options.StartRound && plan.EnterSignalStateAtStart && signal is not null && phases.Count > 1 &&
+                    signal.Work != phases[0].Work && phases.FirstOrDefault(p => p.Work == signal.Work) is { } leadPhase)
+                {
+                    roundPhases.Insert(0, (leadPhase, true));
+                    Write("INFO", $"Round {RoundOf(round, options.Rounds)}: the work/sleep signal reads {WorkSleepMonitor.Text(signal.Work)} at start; " +
+                                  $"run the prepare steps first, then enter phase {leadPhase.Step}");
+                }
+                for (var index = 0; index < roundPhases.Count; index++)
                 {
                     ct.ThrowIfCancellationRequested();
-                    var phase = phases[index];
+                    var (phase, isLead) = roundPhases[index];
+                    // 由切换信号控制时：先等信号进入本阶段的状态；下一阶段状态不同（或只有一个阶段）时，本阶段在信号切走时结束
+                    var nextPhase = index + 1 < roundPhases.Count ? roundPhases[index + 1].Phase : phases[0];
+                    var inputEnds = signal is not null && (phases.Count == 1 || nextPhase.Work != phase.Work);
+                    // 插入的开头阶段不等信号：它本来就是按当时的信号选的，信号若已切走，跑完准备步骤即结束
+                    if (!isLead && signal is not null && signal.Work != phase.Work)
+                    {
+                        Write("INFO", $"Round {RoundOf(round, options.Rounds)}, phase {phase.Step}: waiting for the work/sleep signal to switch to {WorkSleepMonitor.Text(phase.Work)}");
+                        await signal.WaitForAsync(phase.Work, ct).ConfigureAwait(false);
+                    }
                     supplyStarted = true;
-                    await ApplySupplyAsync(phase, lastPhase, declaredLines, options.SettleMs, ct).ConfigureAwait(false);
+                    // ApplySupply=false：电源和供电线路由准备表/休眠表里的步骤控制（IO 切换、没有电源脚本时）
+                    if (phase.ApplySupply)
+                        await ApplySupplyAsync(phase, lastPhase, declaredLines, options.SettleMs, ct).ConfigureAwait(false);
                     lastPhase = phase;
 
                     var dwell = Scaled(phase.Dwell);
                     var phaseStart = DateTime.Now;
                     var phaseStartElapsed = clock.Elapsed;
-                    var deadline = phaseStartElapsed + dwell;
+                    var deadline = inputEnds ? TimeSpan.MaxValue : phaseStartElapsed + dwell;
+                    using var phaseEnd = new CancellationTokenSource();
+                    using var watchStop = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                    var phaseEndWatch = inputEnds ? WatchSignalAsync(signal!, !phase.Work, phaseEnd, watchStop.Token) : Task.CompletedTask;
                     var record = new CyclePhaseRecord
                     {
                         Round = round, Step = phase.Step, Work = phase.Work, Voltage = phase.Voltage, Started = phaseStart, Ended = phaseStart, PlannedDwell = phase.Dwell,
@@ -367,23 +439,31 @@ public sealed class CycleRunner
                     var cycleElapsed = phaseStartElapsed - roundStartElapsed;
                     if (options.LogFormat == TestDataFormat.FigKey)
                     {
-                        foreach (var station in stations) log.WritePhase(phaseStart, round, station, index + 1, phases.Count, phase, phase.Dwell, cycleElapsed);
+                        foreach (var station in stations) log.WritePhase(phaseStart, round, station, index + 1, roundPhases.Count, phase, phase.Dwell, cycleElapsed);
                     }
                     else if (stations.Count > 0)
                     {
-                        log.WritePhase(phaseStart, round, stations[0], index + 1, phases.Count, phase, phase.Dwell, cycleElapsed);
+                        log.WritePhase(phaseStart, round, stations[0], index + 1, roundPhases.Count, phase, phase.Dwell, cycleElapsed);
                     }
-                    Write("INFO", $"Round {round}/{options.Rounds}, phase {phase.Step} ({index + 1}/{phases.Count}): {phase.Voltage:0.###} V, Work={phase.WorkText}, " +
-                                  $"{phase.LinesText}, dwell {Minutes(phase.Dwell)} min{(scale > 1 ? $" (runs {dwell.TotalSeconds:0.#} s)" : "")}" +
-                                  (phase.WaitSec > 0 ? $", wait {phase.WaitSec:0.###} s before testing (inside the dwell time)" : "") +
+                    var dwellText = inputEnds
+                        ? $"until the work/sleep signal switches to {WorkSleepMonitor.Text(!phase.Work)}"
+                        : $"dwell {Minutes(phase.Dwell)} min{(scale > 1 ? $" (runs {dwell.TotalSeconds:0.#} s)" : "")}";
+                    var supplyText = phase.ApplySupply
+                        ? $"{phase.Voltage:0.###} V, Work={phase.WorkText}, {phase.LinesText}"
+                        : $"Work={phase.WorkText}, supply and lines left to the {(phase.Work ? "prepare (Initial)" : "sleep")} steps";
+                    Write("INFO", $"Round {RoundOf(round, options.Rounds)}, phase {phase.Step} ({index + 1}/{roundPhases.Count}): {supplyText}, {dwellText}" +
+                                  (isLead && !phase.Work ? ", prepare steps first" : "") +
+                                  (phase.WaitSec > 0 ? $", wait {phase.WaitSec:0.###} s before testing (inside the phase)" : "") +
                                   (phase.RunOnce ? ", exit after the first pass" : ""));
-                    PhaseChanged?.Invoke(new CyclePhaseState(round, options.Rounds, index + 1, phases.Count, phase, phaseStart, phaseStart + dwell, phase.Dwell)
+                    PhaseChanged?.Invoke(new CyclePhaseState(round, options.Rounds, index + 1, roundPhases.Count, phase, phaseStart, inputEnds ? phaseStart : phaseStart + dwell, phase.Dwell)
                     {
                         StartedTimestamp = Stopwatch.GetTimestamp(),
-                        EffectiveDwell = dwell,
+                        EffectiveDwell = inputEnds ? TimeSpan.Zero : dwell,
+                        InputControlled = inputEnds,
                     });
 
-                    var prepareNow = phase.Work && lists[CycleStage.Prepare].Count > 0;
+                    // 工作阶段照常执行准备步骤；插入的开头休眠阶段也先执行一遍准备步骤再进入休眠
+                    var prepareNow = (phase.Work || isLead) && lists[CycleStage.Prepare].Count > 0;
                     var roundNumber = round;
                     using var phaseCancellation = CancellationTokenSource.CreateLinkedTokenSource(ct);
                     var phaseToken = phaseCancellation.Token;
@@ -397,12 +477,16 @@ public sealed class CycleRunner
                         try
                         {
                             phaseToken.ThrowIfCancellationRequested();
-                            var runPrepare = prepareNow && (options.PrepareEachWorkPhase || !Contains(prepared, station.Index));
-                            var (passes, firstPassComplete) = await RunPhaseAsync(station, roundNumber, options.Rounds, phase, lists, runPrepare, clock, deadline, scale, options, log, stationCounts[station.Index],
+                            var runPrepare = prepareNow && ((!sequences.PrepareOncePerBatch && options.PrepareEachWorkPhase) || !Contains(prepared, station.Index));
+                            var (passes, firstPassComplete, entryComplete, prepareComplete) = await RunPhaseAsync(station, roundNumber, options.Rounds, phase, lists, runPrepare, plan.CountPassesPerPhase, clock, deadline, phaseEnd.Token, scale, options, log, stationCounts[station.Index],
                                 stationResults[station.Index], figKeyContexts.GetValueOrDefault(station.Index), phaseToken).ConfigureAwait(false);
                             lock (record.Passes) record.Passes[station.Index] = passes;
-                            if (!firstPassComplete) Interlocked.Increment(ref incompletePhases);
-                            if (runPrepare) lock (prepared) prepared.Add(station.Index);
+                            if (!firstPassComplete)
+                                lock (incompleteByStation) incompleteByStation[station.Index]++;
+                            if (runPrepare && sequences.PrepareOncePerBatch && phase.Work && !entryComplete)
+                                throw new TestSetupException($"{station.Module}: Initial did not finish before the work phase ended. Check the configured dwell time.");
+                            // 开头休眠阶段里准备步骤被信号切换打断时不算已准备，下一个工作阶段会重新执行
+                            if (runPrepare && (phase.Work || prepareComplete)) lock (prepared) prepared.Add(station.Index);
                         }
                         catch (OperationCanceledException) when (phaseToken.IsCancellationRequested)
                         {
@@ -425,6 +509,8 @@ public sealed class CycleRunner
                     finally
                     {
                         record.Ended = DateTime.Now;
+                        watchStop.Cancel();
+                        await phaseEndWatch.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
                         if (phaseBench is not null)
                             await phaseBench.WaitForOperationsAsync().ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
                     }
@@ -437,7 +523,7 @@ public sealed class CycleRunner
                     }
                 }
                 summary.RoundsCompleted = round - options.StartRound + 1;
-                Write("INFO", $"Round {round}/{options.Rounds} finished");
+                Write("INFO", $"Round {RoundOf(round, options.Rounds)} finished");
                 if (allTestStopped)
                 {
                     summary.TestStopped = true;
@@ -523,10 +609,12 @@ public sealed class CycleRunner
                     }
                 }
             }
-            summary.IncompletePhases = incompletePhases;
+            summary.IncompletePhases = incompleteByStation.Values.Sum();
             try { busSub.Dispose(); } catch { }
             summary.BusLogWriteFailures = log.BusLogWriteFailures;
             var normal = !summary.Aborted && summary.Error.Length == 0 && summary.BusLogWriteFailures == 0;
+            if (signal is not null)
+                await signal.DisposeAsync().ConfigureAwait(false);
             if (figKeyContexts.Count == 0 || supplyStarted)
                 await ApplyEndStateAsync(normal ? options.NormalEnd : options.AbortEnd, normal, declaredLines, summary).ConfigureAwait(false);
             if (summary.BusLogWriteFailures > 0)
@@ -538,7 +626,10 @@ public sealed class CycleRunner
             summary.Stations = stations.Select(station =>
             {
                 var counts = stationCounts[station.Index];
-                return new CycleStationTotals(station.Index, counts[0], counts[1], counts[2], counts[3]);
+                return new CycleStationTotals(station.Index, counts[0], counts[1], counts[2], counts[3])
+                {
+                    IncompletePhases = incompleteByStation[station.Index]
+                };
             }).ToArray();
             summary.PassSteps = summary.Stations.Sum(station => station.Pass);
             summary.FailSteps = summary.Stations.Sum(station => station.Fail);
@@ -692,6 +783,7 @@ public sealed class CycleRunner
         if (_psu is not null)
         {
             await _psu.SetVoltageAsync(phase.Voltage, ct).ConfigureAwait(false);
+            ct.ThrowIfCancellationRequested();
             if (previous is null) await _psu.SetOutputAsync(true, ct).ConfigureAwait(false);
             Write("INFO", $"Power supply: {phase.Voltage:0.###} V{(previous is null ? ", output ON" : "")}");
         }
@@ -781,18 +873,31 @@ public sealed class CycleRunner
     }
 
     /// <summary>一个工位在一个阶段里的执行；返回完整执行的遍数以及首遍必需步骤是否完整跑完。</summary>
-    private async Task<(int Passes, bool FirstPassComplete)> RunPhaseAsync(CycleStation station, int round, int totalRounds, PowerCyclePhase phase,
-        Dictionary<CycleStage, List<TestItemDefinition>> lists, bool runPrepare, Stopwatch clock, TimeSpan deadline, double scale,
+    /// <param name="runPrepare">工作阶段：进入时执行准备步骤；休眠阶段：先执行准备步骤再进入休眠（IO 模式开始时读到休眠）。</param>
+    /// <param name="countPasses">Seq. No. 按阶段计次（见 <see cref="PowerCyclePlan.CountPassesPerPhase"/>）；false 时写轮次。</param>
+    private async Task<(int Passes, bool FirstPassComplete, bool EntryComplete, bool PrepareComplete)> RunPhaseAsync(CycleStation station, int round, int totalRounds, PowerCyclePhase phase,
+        Dictionary<CycleStage, List<TestItemDefinition>> lists, bool runPrepare, bool countPasses, Stopwatch clock, TimeSpan deadline, CancellationToken phaseEnd, double scale,
         CycleOptions options, FigKeyLog log, int[] counts, List<TestResult> stationResultList, TestContext? figKey, CancellationToken ct)
     {
+        // 阶段结束：到达驻留截止时刻，或测试/休眠切换信号已切走（deadline 为 MaxValue 时只看信号）。
+        // phaseEnd 不取消正在执行的步骤，只是不再开始新的步骤、遍数和等待。
+        bool Ended() => phaseEnd.IsCancellationRequested || clock.Elapsed >= deadline;
+
         async Task WaitUntilAsync(TimeSpan until)
         {
-            var remaining = (until < deadline ? until : deadline) - clock.Elapsed;
-            if (remaining > TimeSpan.Zero) await Task.Delay(remaining, ct).ConfigureAwait(false);
+            if (phaseEnd.IsCancellationRequested) return;
+            var target = until < deadline ? until : deadline;
+            var remaining = target == TimeSpan.MaxValue ? Timeout.InfiniteTimeSpan : target - clock.Elapsed;
+            if (remaining != Timeout.InfiniteTimeSpan && remaining <= TimeSpan.Zero) return;
+            using var wait = CancellationTokenSource.CreateLinkedTokenSource(ct, phaseEnd);
+            try { await Task.Delay(remaining, wait.Token).ConfigureAwait(false); }
+            catch (OperationCanceledException) when (!ct.IsCancellationRequested) { }
         }
 
         // 共享信号源分组（AM/FM/FM87/FM108）组间同步：记住本工位上一个分组，跨遍数也连续计算
         string? syncedGroup = null;
+        // 本阶段的计次：准备 / 进入步骤为 1，重复部分第 n 遍为 n（只在 countPasses 时写进 Seq. No.）
+        var seqNo = 1;
 
         // 一遍序列；阶段到点时等当前步骤完成后停下，剩余步骤不再执行
         async Task<bool> RunListAsync(CycleStage stage)
@@ -806,7 +911,7 @@ public sealed class CycleRunner
             {
                 foreach (var item in lists[stage])
                 {
-                    if (clock.Elapsed >= deadline) return false;
+                    if (Ended()) return false;
                     ct.ThrowIfCancellationRequested();
 
                     var itemGroup = item.Group;
@@ -880,7 +985,7 @@ public sealed class CycleRunner
                         ? FirstNonEmpty(item.Params.GetString("src_function"), item.Group, CycleSequences.FunctionName(stage))
                         : CycleSequences.FunctionName(stage);
                     var stepTime = DateTime.Now;
-                    log.WriteStepResult(stepTime, env, station, round, function, item, result);
+                    log.WriteStepResult(stepTime, env, station, round, function, item, result, countPasses ? seqNo : null);
                     CountStep(counts, result.Status);
                     RecordStationResult(stationResultList, result);
                     Log?.Invoke(new LogEntry(DateTime.Now, item.Id, TestEngine.StatusLevel(result.Status),
@@ -888,7 +993,8 @@ public sealed class CycleRunner
                     ItemFinished?.Invoke(station.Index, item, result, stage);
                     if (stuckStep)
                         throw new TestSetupException($"{station.Module}: step {stuckDesc} did not stop after cancellation and still owns the station devices; aborting to prevent concurrent device access.");
-                    if (figKey is not null && (result.Status is TestStatus.Fail or TestStatus.Error) && FigKeyRun.ShouldStop(item, result))
+                    if (result.Status is TestStatus.Fail or TestStatus.Error &&
+                        (SharedBenchCoordinator.IsSharedPowerStep(item) || (figKey is not null && FigKeyRun.ShouldStop(item, result))))
                         throw new TestSetupException($"{station.Module} \"{item.Name}\" failed: {result.Message}");
                     if (IsTestStop(item))
                     {
@@ -908,29 +1014,41 @@ public sealed class CycleRunner
 
         bool Stopped() => _testStopped.ContainsKey(station.Index);
         // 已执行到 TestStop 的工位不再参与后续阶段（也不等驻留时间）
-        if (Stopped()) return (0, true);
+        if (Stopped()) return (0, true, true, false);
 
         // Wait(s) 计入驻留时间
         if (phase.WaitSec > 0) await WaitUntilAsync(clock.Elapsed + TimeSpan.FromSeconds(phase.WaitSec / scale)).ConfigureAwait(false);
         var interval = TimeSpan.FromSeconds((phase.IntervalSec ?? options.DefaultIntervalSec) / scale);
         var passes = 0;
         var entryComplete = true;
+        var prepareComplete = false;
         var entryStage = phase.Work ? CycleStage.Prepare : CycleStage.SleepEnter;
+        // 休眠阶段要求先准备（IO 模式开始时读到休眠）：先跑一遍准备步骤唤醒产品，完成后再进入休眠
+        if (!phase.Work && runPrepare)
+        {
+            entryComplete = prepareComplete = await RunListAsync(CycleStage.Prepare).ConfigureAwait(false);
+            if (!prepareComplete) entryStage = CycleStage.Prepare;
+            if (Stopped()) return (passes, true, true, prepareComplete);
+        }
         var needsEntry = phase.Work ? runPrepare : lists[CycleStage.SleepEnter].Count > 0;
-        if (needsEntry)
+        if (needsEntry && entryComplete)
+        {
             entryComplete = await RunListAsync(entryStage).ConfigureAwait(false);
-        if (Stopped()) return (passes, true);
+            if (phase.Work) prepareComplete = entryComplete;
+        }
+        if (Stopped()) return (passes, true, true, prepareComplete);
 
         var repeat = phase.Work ? CycleStage.Work : CycleStage.SleepRepeat;
         var needsRepeat = lists[repeat].Count > 0;
         if (entryComplete && needsRepeat)
         {
-            while (clock.Elapsed < deadline)
+            while (!Ended())
             {
                 var passStart = clock.Elapsed;
+                seqNo = passes + 1;
                 if (!await RunListAsync(repeat).ConfigureAwait(false)) break;
                 passes++;
-                if (Stopped()) return (passes, true);
+                if (Stopped()) return (passes, true, true, prepareComplete);
                 if (phase.RunOnce) break;
                 var next = clock.Elapsed + interval;
                 // 步骤和间隔都接近零时不空转
@@ -942,10 +1060,24 @@ public sealed class CycleRunner
         if (!firstPassComplete)
         {
             var missing = !entryComplete ? CycleSequences.FunctionName(entryStage) : CycleSequences.FunctionName(repeat);
-            Write("WARN", $"Round {round}/{totalRounds}, phase {phase.Step}: did not complete the first pass of {missing} before dwell deadline (passes={passes}).", station.Index);
+            Write("WARN", $"Round {RoundOf(round, totalRounds)}, phase {phase.Step}: did not complete the first pass of {missing} before the phase ended (passes={passes}).", station.Index);
         }
         if (!phase.RunOnce) await WaitUntilAsync(deadline).ConfigureAwait(false);
-        return (passes, firstPassComplete);
+        return (passes, firstPassComplete, entryComplete, prepareComplete);
+    }
+
+    /// <summary>日志里的轮次：总轮数为 0 表示不限（由 IO 切换、手动停止）。</summary>
+    private static string RoundOf(int round, int total) => total > 0 ? $"{round}/{total}" : $"{round}/unlimited";
+
+    /// <summary>信号切到 <paramref name="target"/> 时结束当前阶段。</summary>
+    private static async Task WatchSignalAsync(WorkSleepMonitor signal, bool target, CancellationTokenSource phaseEnd, CancellationToken ct)
+    {
+        try
+        {
+            await signal.WaitForAsync(target, ct).ConfigureAwait(false);
+            phaseEnd.Cancel();
+        }
+        catch (OperationCanceledException) { }
     }
 
     /// <summary>计划文件的内容：这次运行实际要执行什么、没有执行什么以及原因。</summary>
@@ -958,11 +1090,11 @@ public sealed class CycleRunner
             $"Sequence workbook: {options.SequencePath}",
             $"Cycle table: {options.CyclePath} (sheet {plan.Sheet})",
             $"System version: {options.SystemVersion}",
-            $"Rounds: {options.Rounds} (source: {options.RoundsSource}; cycle table value {plan.TableRounds})",
+            $"Rounds: {(options.Rounds > 0 ? options.Rounds.ToString(CultureInfo.InvariantCulture) : "unlimited")} (source: {options.RoundsSource}; cycle table value {plan.TableRounds})",
             $"Default interval when Interval Time(s) is blank: {options.DefaultIntervalSec:0.###} s",
             $"Time scale: {options.TimeScale:0.###}x{(options.TimeScale > 1 ? " (simulation only; dwell, wait, interval, and Wait steps are shortened)" : "")}",
             $"Stations: {string.Join(", ", stations.Select(s => $"{s.Module}={s.Dut}{(s.Hub.Simulated ? " (simulated)" : "")}"))}",
-            $"Prepare sheet: {(sequences.PrepareSheet.Length > 0 ? sequences.PrepareSheet : "(none)")}, run {(options.PrepareEachWorkPhase ? "at the start of every Work=ON phase" : "once, in the first Work=ON phase")}",
+            $"Prepare sheet: {(sequences.PrepareSheet.Length > 0 ? sequences.PrepareSheet : "(none)")}, run {(!sequences.PrepareOncePerBatch && options.PrepareEachWorkPhase ? "at the start of every Work=ON phase" : "once, in the first Work=ON phase")}",
             $"Sleep sheet: {(sequences.SleepSheet.Length > 0 ? sequences.SleepSheet : "(none)")}" +
             (sequences.SleepRepeatRow > 0 ? $", rows before {sequences.SleepRepeatRow} run once on entering a Work=OFF phase, rows from {sequences.SleepRepeatRow} repeat" : ""),
             "Rules: Work=ON repeats the work steps during the dwell time; Work=OFF runs the sleep entry once and then repeats the sleep measurement. " +

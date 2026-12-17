@@ -335,6 +335,316 @@ public sealed class Cmw100ScriptTests
         await instrument;
     }
 
+    [Fact]
+    public async Task Wlan_ch155_standard_bw_use_opc_and_retries_reliability_71_or_out_of_range()
+    {
+        Assert.True(Cmw100Session.RequiresOpcSync("CONFigure:WLAN:MEAS1:ISIGnal:STANdard VHTofdm"));
+        Assert.True(Cmw100Session.RequiresOpcSync("CONFigure:WLAN:MEAS1:ISIGnal:BWIDth BW80mhz"));
+        Assert.Equal("Signal Bandwidth Mismatch", Cmw100Step.ReliabilityText(71));
+
+        using var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        var port = ((IPEndPoint)listener.LocalEndpoint).Port;
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        const string wlanFetch = "FETCh:WLAN:MEAS1:MEValuation:MODulation:AVERage?";
+        var instrument = ServeAsync(listener, [
+            ("CONFigure:WLAN:MEAS1:ISIGnal:STANdard VHTofdm", null),
+            ("*OPC?", "1"),
+            ("SYST:ERR?", "+0,\"No error\""),
+            ("CONFigure:WLAN:MEAS1:ISIGnal:BWIDth BW80mhz", null),
+            ("*OPC?", "1"),
+            ("SYST:ERR?", "+0,\"No error\""),
+            // Case 1: first read returns reliability 71, retry succeeds with 8.9 dBm
+            (wlanFetch, "71,INV"),
+            ("ABORt:WLAN:MEAS1:MEValuation", null),
+            ("SYST:ERR?", "+0,\"No error\""),
+            ("INITiate:WLAN:MEAS1:MEValuation", null),
+            ("SYST:ERR?", "+0,\"No error\""),
+            ("FETCh:WLAN:MEAS1:MEValuation:STATe?", "RDY"),
+            (wlanFetch, "0,1,2,3,4,5,6,7,8,9,10,11,8.9"),
+            // Case 2: persistent reliability 71 is reported as clean test FAIL instead of unknown IOException
+            (wlanFetch, "71,INV"),
+            ("ABORt:WLAN:MEAS1:MEValuation", null),
+            ("SYST:ERR?", "+0,\"No error\""),
+            ("INITiate:WLAN:MEAS1:MEValuation", null),
+            ("SYST:ERR?", "+0,\"No error\""),
+            ("FETCh:WLAN:MEAS1:MEValuation:STATe?", "RDY"),
+            (wlanFetch, "71,INV"),
+        ], deadline.Token);
+
+        await using var hub = new DeviceHub();
+        var project = new TestProject();
+        project.Uts.Cmw100Name = $"127.0.0.1:{port}";
+        var ctx = new TestContext { Hub = hub, Profile = ProfileFactory.CreateDvWorkbook(), Project = project, Run = new RunRecord(), Log = _ => { } };
+        var executor = new ScriptLabViewExecutor();
+
+        var stdRes = new TestResult();
+        await executor.ExecuteAsync(Item("VS_W", "WLAN_TX_SD|CONFigure:WLAN:MEAS1:ISIGnal:STANdard VHTofdm"), stdRes, ctx, deadline.Token);
+        Assert.Equal(TestStatus.Pass, stdRes.Status);
+        var bwRes = new TestResult();
+        await executor.ExecuteAsync(Item("VS_W", "WLAN_TX_BW|CONFigure:WLAN:MEAS1:ISIGnal:BWIDth BW80mhz"), bwRes, ctx, deadline.Token);
+        Assert.Equal(TestStatus.Pass, bwRes.Status);
+
+        var readItem = Item("VS_R", $"WIFI_CH155|{wlanFetch}|12", "6", "11", "dbm");
+        var recovered = new TestResult();
+        await executor.ExecuteAsync(readItem, recovered, ctx, deadline.Token);
+        Assert.Equal(TestStatus.Pass, recovered.Status);
+        Assert.Equal("8.9", Assert.Single(recovered.Measurements).Value);
+
+        var persistent71 = new TestResult();
+        await executor.ExecuteAsync(readItem, persistent71, ctx, deadline.Token);
+        Assert.Equal(TestStatus.Fail, persistent71.Status);
+        Assert.Contains("Signal Bandwidth Mismatch", persistent71.Message);
+
+        await hub.CloseCmw100Async();
+        await instrument;
+    }
+
+    [Fact]
+    public void Button_box_in3_keeps_series_relay_closed_and_lvds_start_comp_uses_extended_timeout()
+    {
+        var in1 = ScriptLabViewExecutor.ResolveDmcNamedAdoOps("BUTTON_BOX_IN1-T");
+        var in2 = ScriptLabViewExecutor.ResolveDmcNamedAdoOps("BUTTON_BOX_IN2-T");
+        var in3 = ScriptLabViewExecutor.ResolveDmcNamedAdoOps("BUTTON_BOX_IN3-T");
+        Assert.NotNull(in1);
+        Assert.NotNull(in2);
+        Assert.NotNull(in3);
+        Assert.Equal([("BUTTON_BOX_IN_510R", false), ("BUTTON_BOX_IN_6.92K", false)], in1);
+        Assert.Equal([("BUTTON_BOX_IN_510R", true), ("BUTTON_BOX_IN_6.92K", false)], in2);
+        Assert.Equal([("BUTTON_BOX_IN_510R", true), ("BUTTON_BOX_IN_6.92K", true)], in3);
+
+        var path = Path.Combine(Path.GetTempPath(), $"lvds-timeout-{Guid.NewGuid():N}.xlsx");
+        try
+        {
+            using var workbook = new XLWorkbook();
+            var groups = workbook.AddWorksheet("TestGroup");
+            groups.Cell("A1").Value = "Part Group";
+            groups.Cell("B1").Value = "Sequence";
+            groups.Cell("C1").Value = "TEST?";
+            groups.Cell("A2").Value = "LVDS_Test";
+            groups.Cell("B2").Value = "P";
+            groups.Cell("C2").Value = "√";
+            workbook.AddWorksheet("CAN-Diag").Cell("A1").Value = "CAN Message";
+            var steps = workbook.AddWorksheet("LVDS_Test");
+            steps.Cell("A1").Value = "Function";
+            steps.Cell("B1").Value = "Type";
+            steps.Cell("C1").Value = "Step Name";
+            steps.Cell("B2").Value = "LvdsStartComp";
+            steps.Cell("C2").Value = "ABT-LvdsComp[1_0_5000_1400_5000_101_13000_FE0000_0_3000]";
+            workbook.SaveAs(path);
+
+            var script = ExcelScriptLoader.Load(path, [ProfileFactory.CreateDvWorkbook()], BenchConfig.CreateLabViewDefault());
+            var item = Assert.Single(script.Items);
+            Assert.True(item.TimeoutMs >= 45000, $"Expected LVDS step TimeoutMs >= 45000, got {item.TimeoutMs}");
+        }
+        finally { File.Delete(path); }
+    }
+
+    [Fact]
+    public async Task SharedBench_waits_for_voltage_readback_to_settle()
+    {
+        var readings = new Queue<double>([13.8, 10.2, 8.15]);
+        var psu = new SettlingFakePowerSupply(readings);
+        var logs = new List<string>();
+        var bench = new SharedBenchCoordinator(psu, null);
+        bench.Log += logs.Add;
+        await bench.WaitForVoltageSettledAsync(8.0, CancellationToken.None, toleranceV: 0.35, maxAttempts: 5, pollIntervalMs: 10);
+        Assert.Empty(readings);
+        Assert.Contains(logs, l => l.Contains("settled at 8.15 V"));
+    }
+
+    private sealed class SettlingFakePowerSupply(Queue<double> readings) : FigKeyTestSuite.Core.Comm.Instruments.IPowerSupply
+    {
+        public Task SetVoltageAsync(double volts, CancellationToken ct = default) => Task.CompletedTask;
+        public Task SetOutputAsync(bool on, CancellationToken ct = default) => Task.CompletedTask;
+        public Task<double?> MeasureOutputVoltageAsync(CancellationToken ct = default) =>
+            Task.FromResult<double?>(readings.Count > 0 ? readings.Dequeue() : 8.0);
+    }
+
+    [Fact]
+    public void Abt_lvds_settle_retry_ican_relay_cache_and_zero_alloc_canlog_format_work()
+    {
+        // 1. ABT camera settle & LvdsResult rgb_cnt_pixel retry trigger
+        var abtSpec = ScriptLabViewExecutor.ParseLegacyLvdsStartComp("ABT-LvdsComp[1_0_5000_1400_5000_101_13000_FE0000_0_3000]");
+        var fidSpec = ScriptLabViewExecutor.ParseLegacyLvdsStartComp("FID-LvdsComp[0_0_2000_101_1600_101_600_0000FF_0_1000]");
+        Assert.True(ScriptLabViewExecutor.ShouldDelayAbtCameraSettle(abtSpec));
+        Assert.False(ScriptLabViewExecutor.ShouldDelayAbtCameraSettle(fidSpec));
+        Assert.True(ScriptLabViewExecutor.ShouldRestartLvdsCompareOnRetry([
+            Measurement.Number("ABT_1_J2_CH1_rgb_cnt_pixel", 0, "pixel", 2580000, 2600000),
+            Measurement.Number("ABT_1_J2_CH1_fps", 60, "fps", 55, 65),
+        ]));
+        Assert.False(ScriptLabViewExecutor.ShouldRestartLvdsCompareOnRetry([
+            Measurement.Number("ABT_1_J2_CH1_rgb_cnt_pixel", 2590000, "pixel", 2580000, 2600000),
+            Measurement.Number("ABT_1_J2_CH1_fps", 30, "fps", 55, 65),
+        ]));
+
+        // 2. DmcManualConfig recent CAN relay cache avoids redundant COM20 readback lock
+        var dmc = new DmcManualConfig
+        {
+            Port = "COM20",
+            ModuleId = 1,
+            Kl30Channel = 1,
+            IgnitionChannel = 17,
+            CanRelays = new(StringComparer.OrdinalIgnoreCase)
+            {
+                ["BLCAN"] = new(1, 3),
+                ["ICAN"] = new(1, 4),
+            },
+        };
+        var bits = new char[48];
+        Array.Fill(bits, '0');
+        string Send(string cmd)
+        {
+            var ch = int.Parse(cmd.Substring(5, 2));
+            bits[ch - 1] = cmd[^1];
+            return cmd + ",OK";
+        }
+        Assert.False(dmc.HasRecentCanRelay("ICAN", 1));
+        Assert.True(dmc.OperateCanRelay("ICAN", true, CancellationToken.None, () => new string(bits), Send));
+        Assert.True(dmc.HasRecentCanRelay("ICAN", 1));
+        Assert.False(dmc.HasRecentCanRelay("BLCAN", 1));
+        Assert.True(dmc.OperateCanRelay("BLCAN", true, CancellationToken.None, () => new string(bits), Send));
+        Assert.False(dmc.HasRecentCanRelay("ICAN", 1));
+        Assert.True(dmc.HasRecentCanRelay("BLCAN", 1));
+        _ = dmc.OperateRelays("RESET", false, CancellationToken.None, () => new string(bits), Send);
+        Assert.False(dmc.HasRecentCanRelay("BLCAN", 1));
+
+        // 3. Zero-allocation CANLOG formatter matches exact legacy output
+        var buf = new char[512];
+        var ts = new DateTime(2026, 12, 8, 15, 49, 56, 503);
+        var rxFrame = new FigKeyTestSuite.Core.Comm.Can.CanFrame(0x712, [0x02, 0x10, 0x01, 0x55], false, true, true);
+        var rxLen = FigKeyTestSuite.Core.Cycle.FigKeyLog.FormatCanLogLine(buf, ts, isTx: false, rxFrame, periodMs: null);
+        Assert.Equal("2026-12-08 15:49:56.503   RX: 0x712:02\t10\t01\t55\r\n", new string(buf, 0, rxLen));
+
+        var txFrame = new FigKeyTestSuite.Core.Comm.Can.CanFrame(0x109, [0xAA, 0x00, 0xFF], false, true, true);
+        var txLen = FigKeyTestSuite.Core.Cycle.FigKeyLog.FormatCanLogLine(buf, ts, isTx: true, txFrame, periodMs: 20);
+        Assert.Equal("2026-12-08 15:49:56.503   TX: 0x109:AA\t00\tFF_CYC_20ms\r\n", new string(buf, 0, txLen));
+    }
+
+    [Fact]
+    public void EthP8_vlan_source_selection_and_abt_camera_open_settle_helpers_work()
+    {
+        // 1. new-pc VLAN layout (DUT1VLAN11..DUT6VLAN16 = 172.20.20.191..196) maps each station to its own NIC
+        string[] newPcIps = [
+            "172.20.20.191", "172.20.20.192", "172.20.20.193", "172.20.20.194", "172.20.20.195", "172.20.20.196",
+            "172.20.20.231", "172.20.20.232", "172.20.20.233", "172.20.20.234", "172.20.20.235", "172.20.20.236",
+        ];
+        Assert.Equal("172.20.20.191", ScriptLabViewExecutor.ResolvePingSourceCandidates("EthP8", "172.20.20.33", 0, newPcIps)[0]);
+        Assert.Equal("172.20.20.193", ScriptLabViewExecutor.ResolvePingSourceCandidates("EthP8", "172.20.20.33", 2, newPcIps)[0]);
+        Assert.Equal("172.20.20.196", ScriptLabViewExecutor.ResolvePingSourceCandidates("EthP8", "172.20.20.33", 5, newPcIps)[0]);
+        Assert.Equal("172.20.20.234", ScriptLabViewExecutor.ResolvePingSourceCandidates("EthP7", "172.20.20.33", 3, newPcIps)[0]);
+
+        // 2. ABT cancel-image and camera-open UDS request matchers
+        Assert.True(ScriptUdsExecutor.IsLegacyAbtCancelImageRequest([0x31, 0x01, 0xC0, 0x15, 0x01, 0x07, 0x00]));
+        Assert.False(ScriptUdsExecutor.IsLegacyAbtCancelImageRequest([0x31, 0x01, 0xC0, 0x15, 0x01, 0x07, 0x01]));
+        Assert.True(ScriptUdsExecutor.IsLegacyCameraOpenRequest([0x31, 0x01, 0xC0, 0x0C, 0x01, 0x06, 0x01])); // DMS
+        Assert.True(ScriptUdsExecutor.IsLegacyCameraOpenRequest([0x31, 0x01, 0xC0, 0x0C, 0x01, 0x09, 0x01])); // NGX
+        Assert.False(ScriptUdsExecutor.IsLegacyCameraOpenRequest([0x31, 0x01, 0xC0, 0x0C, 0x01, 0x06, 0x00])); // Close
+
+        // 3. TSN active guard exposes idle state cleanly
+        Assert.False(ScriptLabViewExecutor.IsAnyTsnJobActive());
+    }
+
+    [Fact]
+    public void Unprefixed_UDS_defaults_to_LegacyDcanNode_when_in_CanDiag_and_8678CamSetting_loads()
+    {
+        var path = Path.Combine(Path.GetTempPath(), $"figkey-uds8678-{Guid.NewGuid():N}.xlsx");
+        try
+        {
+            using var workbook = new XLWorkbook();
+            var groups = workbook.AddWorksheet("TestGroup");
+            groups.Cell("A1").Value = "Part Group";
+            groups.Cell("B1").Value = "Sequence";
+            groups.Cell("C1").Value = "TEST?";
+            groups.Cell("A2").Value = "Diag";
+            groups.Cell("B2").Value = "P";
+            groups.Cell("C2").Value = "√";
+
+            var diag = workbook.AddWorksheet("CAN-Diag");
+            diag.Cell("A1").Value = "CAN Message";
+            diag.Cell("B1").Value = "Command";
+            diag.Cell("C1").Value = "Respond";
+            diag.Cell("A2").Value = "Read_Software_Version";
+            diag.Cell("B2").Value = "22 F1 95";
+            diag.Cell("C2").Value = "62 F1 95";
+            diag.Cell("A3").Value = "Read_Batt_Adc";
+            diag.Cell("B3").Value = "22 F1 10";
+            diag.Cell("C3").Value = "62 F1 10";
+
+            var judgeF = workbook.AddWorksheet("CAN_Jugde_F");
+            judgeF.Cell("A1").InsertData(new[]
+            {
+                new object[] { "CAN Message", "Data", "Scale", "Offset", "Min", "Max", "Unit" },
+                ["Read_Batt_Adc", "Byte;3,1", 1.0, 0.0, 0.0, 255.0, "cnt"],
+            });
+
+            var steps = workbook.AddWorksheet("Diag");
+            steps.Cell("A1").Value = "Function";
+            steps.Cell("B1").Value = "Type";
+            steps.Cell("C1").Value = "Step Name";
+            steps.Cell("B2").Value = "UDS";
+            steps.Cell("C2").Value = "Read_Software_Version";
+            steps.Cell("B3").Value = "UDS_Jugde_F";
+            steps.Cell("C3").Value = "Read_Batt_Adc";
+            steps.Cell("B4").Value = "UDS";
+            steps.Cell("C4").Value = "Unknown_Not_In_Dict";
+            steps.Cell("B5").Value = "CameraPara";
+            steps.Cell("C5").Value = "8678CamSettingJ5_CH1[4_0_1920_1080_60]";
+            steps.Cell("B6").Value = "CameraPara";
+            steps.Cell("C6").Value = "8678CamSettingJ5_CH2[4_1_1920_2160_30]";
+            workbook.SaveAs(path);
+
+            var bench = BenchConfig.CreateLabViewDefault();
+            bench.Stations[0].LegacyDcan = new UdsNodeConfig
+            {
+                Confirmed = true, CanChannel = 3, RequestId = 0x756, ResponseId = 0x7D6, TxDataLength = 64,
+            };
+            var script = ExcelScriptLoader.Load(path, [ProfileFactory.CreateDvWorkbook()], bench);
+            Assert.Equal(5, script.Items.Count);
+            Assert.Equal(ScriptFormat.UdsExecutor, script.Items[0].Executor);
+            Assert.Equal(BenchConfig.LegacyDcanNode, script.Items[0].Params.GetInt("node", -1));
+            Assert.Equal(ScriptFormat.UdsExecutor, script.Items[1].Executor);
+            Assert.Equal(BenchConfig.LegacyDcanNode, script.Items[1].Params.GetInt("node", -1));
+            Assert.Equal(ScriptFormat.UnavailableExecutor, script.Items[2].Executor);
+            Assert.Equal(ScriptFormat.LabViewExecutor, script.Items[3].Executor);
+            Assert.Equal(ScriptFormat.LabViewExecutor, script.Items[4].Executor);
+        }
+        finally { File.Delete(path); }
+    }
+
+    [Fact]
+    public void LvdsResult_maps_ErrCount_without_underscore_to_error_record_count()
+    {
+        var judges = new System.Text.Json.Nodes.JsonArray
+        {
+            new System.Text.Json.Nodes.JsonObject
+            {
+                ["signal"] = "FID_1_J1_CH1|rgb_cnt_pixel|width|height|fps|ErrCount",
+                ["min"] = "730000|1920|720|55|0",
+                ["max"] = "770000|1920|720|65|2",
+                ["unit"] = "pixel|pixel|pixel|fps|count",
+                ["factor"] = 1,
+                ["offset"] = 0,
+            }
+        };
+        var status = new FigKeyTestSuite.Core.Comm.Rsu.LvdsNativeClient.LvdsImageStatus
+        {
+            StatisticsPixelCount = 750000,
+            Width = 1920,
+            Height = 720,
+            Fps = 58,
+        };
+
+        var measures = ScriptLabViewExecutor.BuildLvdsResultMeasurements("FID_1", 0, 0, judges, status, errorCount: 0);
+
+        Assert.Equal(5, measures.Count);
+        var fps = Assert.Single(measures, m => m.Name == "FID_1_J1_CH1_fps");
+        var err = Assert.Single(measures, m => m.Name == "FID_1_J1_CH1_ErrCount");
+        Assert.Equal(58, fps.Numeric);
+        Assert.Equal(0, err.Numeric);
+        Assert.All(measures, m => Assert.True(m.Pass));
+    }
+
     private static TestItemDefinition Item(string type, string command, string min = "", string max = "", string unit = "", string? srcSheet = null, int? srcRow = null)
     {
         var item = new TestItemDefinition

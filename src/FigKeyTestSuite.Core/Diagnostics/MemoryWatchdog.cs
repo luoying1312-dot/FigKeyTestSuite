@@ -103,10 +103,12 @@ public sealed class MemoryWatchdog : IDisposable
 
         if (shouldCompact && ShouldRunCompact(nowTick))
         {
-            if (level != ResourceHealthLevel.Normal)
+            // 只有真正危险（Critical）时才让界面丢弃明细：Warning 级（句柄数偏高、私有内存过 1.2 GB）
+            // 在 6 工位实机上很常见，丢掉当前一轮的记录会让现场查不到前面的步骤。
+            if (level == ResourceHealthLevel.Critical)
                 try { _onMemoryPressure?.Invoke(); } catch { }
 
-            CompactLargeObjectHeap(blocking: level == ResourceHealthLevel.Critical);
+            CompactLargeObjectHeap(blocking: level != ResourceHealthLevel.Normal);
             CompactionCount++;
             snap = CaptureSnapshot(_monitoredDirectory, _reportDirectory?.Invoke());
             LastSnapshot = snap;
@@ -145,7 +147,7 @@ public sealed class MemoryWatchdog : IDisposable
         if (!force && !ShouldRunCompact(nowTick))
             return false;
 
-        CompactLargeObjectHeap(blocking: false);
+        CompactLargeObjectHeap(blocking: force);
         CompactionCount++;
         LastSnapshot = CaptureSnapshot(_monitoredDirectory, _reportDirectory?.Invoke());
         return true;
@@ -212,7 +214,7 @@ public sealed class MemoryWatchdog : IDisposable
     public static void CompactLargeObjectHeap(bool blocking = false)
     {
         GCSettings.LargeObjectHeapCompactionMode = GCLargeObjectHeapCompactionMode.CompactOnce;
-        GC.Collect(GC.MaxGeneration, blocking ? GCCollectionMode.Forced : GCCollectionMode.Optimized, blocking, compacting: true);
+        GC.Collect(GC.MaxGeneration, blocking ? GCCollectionMode.Aggressive : GCCollectionMode.Forced, blocking, compacting: true);
     }
 
     public static string FormatSnapshot(ResourceHealthSnapshot snap) =>

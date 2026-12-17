@@ -109,7 +109,7 @@ public partial class MainViewModel
     {
         if (!CanRunSelection) return Task.CompletedTask;
         var items = RunnableTreeItems(clicked).ToList();
-        return items.Count == 0 ? Task.CompletedTask
+        return items.Count == 0 || !ConfirmSimulationStart() ? Task.CompletedTask
             : RunRoundsAsync(RunMode.Selected, items, 1, TimeSpan.Zero, IsDv ? SelectedStation : null);
     }
 }

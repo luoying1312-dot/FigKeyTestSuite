@@ -56,24 +56,44 @@ public sealed class UdsFloatsExecutor : ITestExecutor
     {
         var source = item.Params.GetString("source", "voltages");
         var names = (item.Params["names"] as JsonArray)?.Select(n => n?.ToString() ?? "").ToHashSet(StringComparer.OrdinalIgnoreCase);
+        var recordOnly = (item.Params["record_only_names"] as JsonArray)?
+            .Select(n => n?.ToString() ?? "").ToHashSet(StringComparer.OrdinalIgnoreCase);
         var uds = ctx.RequireUds();
         var big = ctx.Profile.Diag.FloatBigEndian;
-        if (source == "temperatures")
+        var temperature = source == "temperatures";
+        result.Section = temperature ? "temperature" : "voltage";
+        var data = await uds.ReadDidAsync(temperature ? ctx.Profile.TemperatureDid : ctx.Profile.VoltageDid, ct, result.Raw).ConfigureAwait(false);
+        var expectedBytes = item.Params.GetInt("expected_bytes", 0);
+        var legacyLayout = expectedBytes > 0 && data.Length != expectedBytes &&
+            data.Length == item.Params.GetInt("legacy_bytes", -1);
+        if (expectedBytes > 0 && data.Length != expectedBytes && !legacyLayout)
         {
-            result.Section = "temperature";
-            var data = await uds.ReadDidAsync(ctx.Profile.TemperatureDid, ct, result.Raw).ConfigureAwait(false);
+            result.Measurements.Add(Measurement.Text("Data Length", $"{data.Length} bytes", $"{expectedBytes} bytes", false));
+            result.JudgeFromMeasurements();
+            return;
+        }
+
+        if (temperature)
+        {
             var specs = ctx.Profile.Temperatures.Where(t => names is null || names.Contains(t.Name));
+            if (recordOnly is not null)
+                specs = specs.Select(t => recordOnly.Contains(t.Name) ? new TempSpec { Name = t.Name, Offset = t.Offset, Judge = false } : t);
             result.Measurements.AddRange(DidParsers.ParseTemperatures(data, specs, big));
         }
         else
         {
-            result.Section = "voltage";
-            var data = await uds.ReadDidAsync(ctx.Profile.VoltageDid, ct, result.Raw).ConfigureAwait(false);
             var specs = ctx.Profile.Voltages.Where(r => names is null || names.Contains(r.Name));
+            if (recordOnly is not null)
+                specs = specs.Select(r => recordOnly.Contains(r.Name) ? new RailSpec { Name = r.Name, Offset = r.Offset, Judge = false } : r);
             result.Measurements.AddRange(DidParsers.ParseVoltages(data, specs, big));
         }
         if (result.Measurements.Count == 0) throw new TestSetupException("The names parameter did not match any measurement");
         result.JudgeFromMeasurements("All measurements are within specification");
+        if (legacyLayout && result.Status == TestStatus.Pass)
+        {
+            result.Status = TestStatus.Warn;
+            result.Message = $"Legacy {data.Length}-byte layout: available channels checked. {expectedBytes - data.Length} bytes of newer fields are missing.";
+        }
     }
 }
 
@@ -98,6 +118,12 @@ public sealed class UdsVersionsExecutor : ITestExecutor
             try
             {
                 var data = await uds.ReadDidAsync(did, ct, result.Raw).ConfigureAwait(false);
+                var expectedBytes = node.GetInt("bytes", 0);
+                if (expectedBytes > 0 && data.Length != expectedBytes)
+                {
+                    result.Measurements.Add(Measurement.Text(name, $"{data.Length} bytes", $"{expectedBytes} bytes", false));
+                    continue;
+                }
                 value = node.GetString("type", "ascii") switch
                 {
                     "bootloader" => DidParsers.ParseBootloaderVersion(data),
@@ -115,12 +141,23 @@ public sealed class UdsVersionsExecutor : ITestExecutor
             }
 
             if (did == 0xF189) ctx.Run.SoftwareVersion = value;
+            var matchF189 = node.GetBool("match_f189", false);
+            if (matchF189)
+            {
+                var f189 = ctx.Run.SoftwareVersion;
+                if (string.IsNullOrWhiteSpace(f189)) unconfigured++;
+                result.Measurements.Add(Measurement.Text($"{name} vs F189", value,
+                    string.IsNullOrWhiteSpace(f189) ? "Read F189 first" : f189,
+                    string.IsNullOrWhiteSpace(f189) ? null : string.Equals(f189, value, StringComparison.OrdinalIgnoreCase)));
+            }
             if (!judge)
             {
                 result.Measurements.Add(Measurement.Text(name, value, "Record only", null));
                 continue;
             }
             ctx.Project.MasterFile.TryGetValue(key, out var expected);
+            if (matchF189 && string.IsNullOrWhiteSpace(expected))
+                ctx.Project.MasterFile.TryGetValue("F189", out expected);
             if (string.IsNullOrWhiteSpace(expected))
             {
                 unconfigured++;
@@ -132,11 +169,13 @@ public sealed class UdsVersionsExecutor : ITestExecutor
                 result.Measurements.Add(Measurement.Text(name, value, expected.Trim(), same));
             }
         }
-        result.JudgeFromMeasurements("Versions match the Master File");
+        result.JudgeFromMeasurements(result.Measurements.Any(m => m.Pass.HasValue)
+            ? "Version checks passed"
+            : "Version and traceability data recorded");
         if (result.Status == TestStatus.Pass && unconfigured > 0)
         {
             result.Status = TestStatus.Warn;
-            result.Message = $"Recorded {unconfigured} versions without evaluation because the expected Master File values are missing";
+            result.Message = $"{unconfigured} version checks require a Master File value or a prior F189 reading";
         }
     }
 
@@ -160,6 +199,13 @@ public sealed class UdsBootCounterExecutor : ITestExecutor
         var mode = item.Params.GetString("mode", "start");
         var names = ctx.Profile.BootCounters;
         var data = await ctx.RequireUds().ReadDidAsync(ctx.Profile.BootCounterDid, ct, result.Raw).ConfigureAwait(false);
+        var expectedBytes = item.Params.GetInt("expected_bytes", 0);
+        if (expectedBytes > 0 && data.Length != expectedBytes)
+        {
+            result.Measurements.Add(Measurement.Text("Data Length", $"{data.Length} bytes", $"{expectedBytes} bytes", false));
+            result.JudgeFromMeasurements();
+            return;
+        }
         var values = DidParsers.ParseBootCounters(data, names);
         result.Measurements.Add(Measurement.Text("Data Length", $"{data.Length} bytes", null, null));
 
@@ -182,32 +228,41 @@ public sealed class UdsBootCounterExecutor : ITestExecutor
             return;
         }
 
+        long? expectedBootDelta = item.Params["expected_boot_delta"] is null ? null : item.Params.GetInt("expected_boot_delta", 0);
+        AddDeltas(result, names, start, values, expectedBootDelta);
+        result.JudgeFromMeasurements("All fail_cnt_xxx deltas are zero. No unexpected resets occurred.");
+    }
+
+    internal static void AddDeltas(TestResult result, IReadOnlyList<string> names,
+        IReadOnlyDictionary<string, ulong> start, IReadOnlyDictionary<string, ulong> values, long? expectedBootDelta)
+    {
         for (var i = 0; i < names.Count; i++)
         {
             var n = names[i];
-            var delta = (long)values[n] - (long)start[n];
+            var delta = (decimal)values[n] - start[n];
+            long? expected = i == 0 ? expectedBootDelta : 0;
             var m = new Measurement
             {
                 Name = "Δ " + n,
                 Value = $"{start[n]} → {values[n]} (Δ={delta})",
-                Numeric = delta,
-                Expected = i == 0 ? "Record only" : "Δ = 0",
-                Pass = i == 0 ? null : delta == 0,
+                Numeric = (double)delta,
+                Expected = expected.HasValue ? $"Δ = {expected}" : "Record only",
+                Pass = expected.HasValue ? delta == expected.Value : null,
             };
             result.Measurements.Add(m);
         }
-        result.JudgeFromMeasurements("All fail_cnt_xxx deltas are zero. No unexpected resets occurred.");
     }
 }
 
 /// <summary>DTC 读取与比对的公共逻辑。</summary>
 internal static class DtcHelper
 {
-    public static async Task ReadAndCompareAsync(TestResult result, TestContext ctx, CancellationToken ct)
+    public static async Task ReadAndCompareAsync(TestResult result, TestContext ctx, CancellationToken ct,
+        bool recordOnly = false, HashSet<int>? allowedOverride = null)
     {
         var mask = (byte)ctx.Profile.Diag.DtcStatusMask;
         var dtcs = await ctx.RequireUds().ReadDtcByStatusMaskAsync(mask, ct, result.Raw).ConfigureAwait(false);
-        var allowed = ctx.AllowedDtcs();
+        var allowed = allowedOverride ?? ctx.AllowedDtcs();
         result.Measurements.Add(Measurement.Text("DTC Count", dtcs.Count.ToString(), null, null));
         foreach (var d in dtcs)
         {
@@ -216,9 +271,14 @@ internal static class DtcHelper
             {
                 Name = "DTC " + d.Hex,
                 Value = $"{DtcCatalog.Describe(d.Code)} [status 0x{d.Status:X2}]",
-                Expected = isAllowed ? "Allowed DTC" : "Unexpected DTC",
-                Pass = isAllowed,
+                Expected = recordOnly ? "Record only" : isAllowed ? "Allowed DTC" : "Unexpected DTC",
+                Pass = recordOnly ? null : isAllowed,
             });
+        }
+        if (recordOnly)
+        {
+            result.JudgeFromMeasurements($"Recorded {dtcs.Count} DTCs before clearing");
+            return;
         }
         var bad = dtcs.Count(d => !allowed.Contains(d.Code));
         result.JudgeFromMeasurements(dtcs.Count == 0 ? "No DTCs" : $"All {dtcs.Count} DTCs are on the allowed list");
@@ -235,7 +295,7 @@ public sealed class UdsDtcReadExecutor : ITestExecutor
     public Task ExecuteAsync(TestItemDefinition item, TestResult result, TestContext ctx, CancellationToken ct)
     {
         result.Section = "dtc";
-        return DtcHelper.ReadAndCompareAsync(result, ctx, ct);
+        return DtcHelper.ReadAndCompareAsync(result, ctx, ct, item.Params.GetBool("record_only", false));
     }
 }
 
@@ -247,10 +307,30 @@ public sealed class UdsDtcClearExecutor : ITestExecutor
     public async Task ExecuteAsync(TestItemDefinition item, TestResult result, TestContext ctx, CancellationToken ct)
     {
         result.Section = "dtc";
-        var resp = await ctx.RequireUds().ClearAllDtcAsync(ct, result.Raw).ConfigureAwait(false);
+        var waitMs = item.Params.GetInt("settle_ms", 500);
+        HashSet<int>? allowedOverride = null;
+        var uds = ctx.RequireUds();
+        if (item.Params.GetBool("require_approved_conditions", false))
+        {
+            waitMs = item.Params.GetInt("settle_ms", -1);
+            if (!item.Params.GetBool("approved_conditions", false) || waitMs <= 0 ||
+                item.Params["allowed_dtcs"] is not JsonArray approved)
+            {
+                result.Status = TestStatus.Skipped;
+                result.Message = "Confirm the DTC clear conditions and configure the approved wait and DTC list before clearing.";
+                return;
+            }
+            if (waitMs >= item.TimeoutMs)
+                throw new TestSetupException("DTC recheck wait must be shorter than the test step timeout.");
+            allowedOverride = approved.Select(entry => DtcCatalog.ParseCode(entry?.ToString() ?? "")).ToHashSet();
+            var prior = await uds.ReadDtcByStatusMaskAsync((byte)ctx.Profile.Diag.DtcStatusMask, ct, result.Raw).ConfigureAwait(false);
+            result.Measurements.Add(Measurement.Text("DTCs before clear",
+                prior.Count == 0 ? "None" : string.Join(", ", prior.Select(d => $"{d.Hex} (0x{d.Status:X2})"))));
+        }
+        var resp = await uds.ClearAllDtcAsync(ct, result.Raw).ConfigureAwait(false);
         result.Measurements.Add(Measurement.Text("Clear DTCs (14 FF FF FF)", UdsClient.Hex(resp), "54", resp.Length >= 1 && resp[0] == 0x54));
-        await Task.Delay(item.Params.GetInt("settle_ms", 500), ct).ConfigureAwait(false);
-        await DtcHelper.ReadAndCompareAsync(result, ctx, ct).ConfigureAwait(false);
+        await Task.Delay(waitMs, ct).ConfigureAwait(false);
+        await DtcHelper.ReadAndCompareAsync(result, ctx, ct, allowedOverride: allowedOverride).ConfigureAwait(false);
     }
 }
 
@@ -274,6 +354,27 @@ public sealed class UdsFaultsExecutor : ITestExecutor
         result.Measurements.Add(Measurement.Text($"StartRoutine 0x{rid:X4}", UdsClient.Hex(start), "RoutineInfo = 10", start.Length >= 1 && start[0] == 0x10));
         var data = await uds.RoutineControlAsync(0x03, rid, null, ct, result.Raw).ConfigureAwait(false);
         var parsed = DidParsers.ParseFaultRoutine(data, recordSize);
+        if (item.Params.GetBool("record_only", false))
+        {
+            var count = parsed.Faults.Count;
+            var hasRecords = parsed.Indication is 0x00 or 0x01 && count > 0;
+            var noRecords = parsed.Indication == 0x02 && count == 0;
+            var validLayout = data.Length >= 2 && parsed.RoutineInfo == 0x10 &&
+                (data.Length - 2) % recordSize == 0 && count <= diag.FaultMaxCount && (hasRecords || noRecords);
+            result.Measurements.Add(Measurement.Text("Result Layout", $"{data.Length} bytes, {parsed.IndicationText}, {count} records",
+                $"RoutineInfo 10, known indication, up to {diag.FaultMaxCount} records of {recordSize} bytes", validLayout));
+            for (var i = 0; i < count; i++)
+                result.Measurements.Add(Measurement.Text($"Fault #{i + 1}", parsed.Faults[i], "Record only"));
+            result.JudgeFromMeasurements("Routine response layout verified");
+            if (result.Status == TestStatus.Pass && hasRecords)
+            {
+                result.Status = TestStatus.Warn;
+                result.Message = parsed.Indication == 0x00
+                    ? "First batch recorded. Pagination and fault content require review."
+                    : "Fault records require review against the approved fault map.";
+            }
+            return;
+        }
         result.Measurements.Add(Measurement.Text("Indication", parsed.IndicationText, "no data (no active faults)",
             parsed.Indication == 0x02 ? true : parsed.Indication == 0x00 ? false : null));
         result.Measurements.Add(Measurement.Text("Fault Count", parsed.Faults.Count.ToString(), null, null));

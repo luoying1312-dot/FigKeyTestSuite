@@ -9,6 +9,17 @@ using FigKeyTestSuite.Core.Scripts;
 
 namespace FigKeyTestSuite.Core.Tests;
 
+/// <summary>
+/// ScpiSessions 的 NI-MAX 别名表是进程级静态表，BenchConfig / StationManager 准备台架时会整表替换。
+/// 本类断言别名内容，必须与其他测试类错开运行，否则并行时偶发被覆盖。
+/// </summary>
+[CollectionDefinition(Name, DisableParallelization = true)]
+public sealed class NiMaxAliasCollection
+{
+    public const string Name = "NiMax alias registry";
+}
+
+[Collection(NiMaxAliasCollection.Name)]
 public sealed class InstrumentResourceTests
 {
     [Theory]

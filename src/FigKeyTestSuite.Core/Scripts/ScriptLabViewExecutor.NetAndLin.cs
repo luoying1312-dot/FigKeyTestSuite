@@ -130,6 +130,7 @@ public sealed partial class ScriptLabViewExecutor
     public static event Action<TsnTrafficReport>? TsnTrafficReported;
 
     private static readonly ConcurrentDictionary<(int Station, int Slot), (string Endpoint, string RemoteLog, DateTime StartedAt, string Label, double TargetMbps)> TsnActiveLogs = new();
+    private static readonly object SwitchAccessLock = new();
 
     internal static void ClearTsnActiveLogs(int stationIndex)
     {
@@ -215,7 +216,9 @@ public sealed partial class ScriptLabViewExecutor
                 attempts = Math.Max(attempts, 3);
                 pingTimeoutMs = Math.Max(pingTimeoutMs, 500);
 
-                var (ok, rttMs, detail) = await ExecuteMultiHomedPingAsync(lvType, ip, ctx.StationIndex, attempts, pingTimeoutMs, ct).ConfigureAwait(false);
+                var (ok, rttMs, detail) = await ExecuteMultiHomedPingAsync(
+                    lvType, ip, ctx.StationIndex, attempts, pingTimeoutMs, ct,
+                    ctx.Project.Uts.TxIpEndP7, ctx.Project.Uts.TxIpEndP8, ctx.Project.Uts.Tuning).ConfigureAwait(false);
                 if (isBoolUnit)
                     result.Measurements.Add(Measurement.Number(command, ok ? 1 : 0, "bool", min ?? 1, max ?? 1, format: "0"));
                 else
@@ -260,14 +263,34 @@ public sealed partial class ScriptLabViewExecutor
                     ? rawCmd
                     : $"{rawCmd} --logfile {remoteLog}";
                 // 进程内调用与 worker 共用同一套实例复用逻辑：每个地址一个实例，TSNR 和在线探测接着用
+                // 先在 SwitchSend 之前登记 TsnActiveLogs，消除 1.3~6.8s 下发窗口内被后台探活撞上同端口的竞态；失败时回滚。
                 var startedAt = DateTime.Now;
                 var label = command.Length > 0 ? command : lvType;
                 var targetMbps = ParseTargetBandwidthMbps(rawCmd);
-                if (NativeWorkerProxy.IsSupported)
-                    NativeWorkerProxy.NwSwitch.SwitchSend(endpoint, fullCmd);
-                else
-                    NativeWorkerHost.SwitchSend(FkSwitchInstanceCache.Shared, endpoint, fullCmd);
                 TsnActiveLogs[(ctx.StationIndex, slot)] = (endpoint, remoteLog, startedAt, label, targetMbps);
+                try
+                {
+                    // 先置位 TsnActiveLogs 阻止新探活进入，再通过 SwitchAccessLock 等待至多一个在途探活彻底结束，
+                    // 并释放 NwSwitchProbe 独立子进程持有的全部后台探活长连接（打流结束后下次轮询自动重连），
+                    // 确保打流期间交换机上只有 NwSwitch 这一条连接，零额外 SSH 会话干扰 iperf3。
+                    lock (SwitchAccessLock)
+                    {
+                        if (NativeWorkerProxy.IsSupported)
+                        {
+                            try { NativeWorkerProxy.NwSwitchProbe.DisposeCurrentWorker(); } catch { }
+                            NativeWorkerProxy.NwSwitch.SwitchSend(endpoint, fullCmd);
+                        }
+                        else
+                        {
+                            NativeWorkerHost.SwitchSend(FkSwitchInstanceCache.Shared, endpoint, fullCmd);
+                        }
+                    }
+                }
+                catch
+                {
+                    TsnActiveLogs.TryRemove((ctx.StationIndex, slot), out _);
+                    throw;
+                }
                 TsnTrafficReported?.Invoke(new TsnTrafficReport(
                     ctx.StationIndex, slot, label, startedAt, startedAt, IsRunning: true,
                     targetMbps, double.NaN, double.NaN, Array.Empty<(double, double)>()));
@@ -283,10 +306,13 @@ public sealed partial class ScriptLabViewExecutor
                 var localTmp = Path.Combine(Path.GetTempPath(), $"tsn_m{ctx.StationIndex + 1}_s{slot}_{Guid.NewGuid():N}.txt");
                 try
                 {
-                    if (NativeWorkerProxy.IsSupported)
-                        NativeWorkerProxy.NwSwitch.SwitchDownload(job.Endpoint, job.RemoteLog, localTmp);
-                    else
-                        NativeWorkerHost.SwitchDownload(FkSwitchInstanceCache.Shared, job.Endpoint, job.RemoteLog, localTmp);
+                    lock (SwitchAccessLock)
+                    {
+                        if (NativeWorkerProxy.IsSupported)
+                            NativeWorkerProxy.NwSwitch.SwitchDownload(job.Endpoint, job.RemoteLog, localTmp);
+                        else
+                            NativeWorkerHost.SwitchDownload(FkSwitchInstanceCache.Shared, job.Endpoint, job.RemoteLog, localTmp);
+                    }
                     var content = File.Exists(localTmp) ? await File.ReadAllTextAsync(localTmp, ct).ConfigureAwait(false) : "";
                     // 原始打流输出随结果带回，测试数据目录按 CCU 模板存到 Module{N}\Module{N}_{命令}\（解析失败也保留，便于排查）
                     result.Raw.Add(new RawExchange
@@ -305,11 +331,13 @@ public sealed partial class ScriptLabViewExecutor
                         job.TargetMbps, avgMbps, lossPct, samples));
                     if (!double.IsNaN(avgMbps))
                     {
+                        var stallSecs = samples.Count(s => s.Mbps <= 0.001);
+                        var stallNote = stallSecs > 0 ? $", {stallSecs}s zero-byte stall" : "";
                         result.Raw.Add(new RawExchange
                         {
                             Channel = $"ETH-P{slot + 4}",
                             Request = job.Label,
-                            Response = $"Avg {avgMbps:0.0} Mbps, Loss {lossPct:0.##}% ({samples.Count} samples)",
+                            Response = $"Avg {avgMbps:0.0} Mbps, Loss {lossPct:0.##}% ({samples.Count} samples{stallNote})",
                         });
                     }
                     var lbl = command.Length > 0 ? $"{command} ({lvType})" : lvType;
@@ -363,21 +391,36 @@ public sealed partial class ScriptLabViewExecutor
     public static bool IsTsnJobActive(int stationIndex, int slot) =>
         TsnActiveLogs.ContainsKey((stationIndex, slot));
 
+    /// <summary>查询当前是否有任意工位正在执行 TSN/iperf3 后台任务。</summary>
+    public static bool IsAnyTsnJobActive() => !TsnActiveLogs.IsEmpty;
+
     /// <summary>探测指定工位 100M TX 以太网（EthP7 绑定源网口）是否在线。</summary>
-    public static async Task<bool> ProbeStationTxOnlineAsync(string targetIp, int stationIndex, int timeoutMs = 300, CancellationToken ct = default)
+    public static async Task<bool> ProbeStationTxOnlineAsync(
+        string targetIp, int stationIndex, int timeoutMs = 300, CancellationToken ct = default,
+        IReadOnlyList<string>? txIpEndP7 = null, IReadOnlyList<string>? txIpEndP8 = null, RuntimeTuning? tuning = null)
     {
         if (string.IsNullOrWhiteSpace(targetIp)) return false;
-        var (ok, _, _) = await ExecuteMultiHomedPingAsync("EthP7", targetIp, stationIndex, 1, timeoutMs, ct).ConfigureAwait(false);
+        var (ok, _, _) = await ExecuteMultiHomedPingAsync("EthP7", targetIp, stationIndex, 1, timeoutMs, ct, txIpEndP7, txIpEndP8, tuning).ConfigureAwait(false);
         return ok;
     }
 
-    /// <summary>通过交换机端口探测指定工位 1000M T1 以太网目标 IP 是否在线。</summary>
-    public static bool ProbeStationSwitchT1Online(string switchEndpoint, string targetIp)
+    /// <summary>
+    /// 通过交换机端口探测指定工位 1000M T1 以太网目标 IP 是否在线。
+    /// 若当前有任意工位正在执行 TSNS/iperf3 打流或正在下发/拉取交换机命令，立即返回 null（跳过探测，保持界面原状态），
+    /// 彻底避免与打流并发干扰。
+    /// </summary>
+    public static bool? TryProbeStationSwitchT1Online(string switchEndpoint, string targetIp)
     {
         if (string.IsNullOrWhiteSpace(switchEndpoint) || string.IsNullOrWhiteSpace(targetIp))
             return false;
+        if (IsAnyTsnJobActive())
+            return null;
+        if (!Monitor.TryEnter(SwitchAccessLock, 0))
+            return null;
         try
         {
+            if (IsAnyTsnJobActive())
+                return null;
             return NativeWorkerProxy.IsSupported
                 ? NativeWorkerProxy.NwSwitchProbe.SwitchPing(switchEndpoint, targetIp)
                 : NativeWorkerHost.SwitchPing(FkSwitchInstanceCache.Shared, switchEndpoint, targetIp);
@@ -386,66 +429,180 @@ public sealed partial class ScriptLabViewExecutor
         {
             return false;
         }
+        finally
+        {
+            Monitor.Exit(SwitchAccessLock);
+        }
     }
 
-    internal static List<string> ResolvePingSourceCandidates(string lvType, string targetIp, int stationIndex, IReadOnlyList<string> localIpv4s)
+    /// <summary>通过交换机端口探测指定工位 1000M T1 以太网目标 IP 是否在线。</summary>
+    public static bool ProbeStationSwitchT1Online(string switchEndpoint, string targetIp) =>
+        TryProbeStationSwitchT1Online(switchEndpoint, targetIp) == true;
+
+    /// <summary>本机一个 IPv4 地址及所在网卡的连接名称（例如 DUT6VLAN16、DUT6TX）。</summary>
+    internal readonly record struct LocalIpv4Nic(string Address, string Name, bool IsUp)
     {
-        var result = new List<string>();
-        var lastDot = targetIp.LastIndexOf('.');
-        if (lastDot <= 0) return result;
-        var subnetPrefix = targetIp[..(lastDot + 1)];
-        var sameSubnet = localIpv4s.Where(ip => ip.StartsWith(subnetPrefix, StringComparison.Ordinal)).Distinct(StringComparer.Ordinal).ToList();
-        if (sameSubnet.Count == 0) return result;
-
-        // pc-134 multi-homed 172.20.20.x NIC layout: EthP7 -> .231..236 (stations 0..5), EthP8 -> .241..246 (stations 0..5).
-        int? preferredLastOctet = null;
-        if (lvType.Equals("EthP7", StringComparison.OrdinalIgnoreCase) && stationIndex is >= 0 and <= 5)
-            preferredLastOctet = 231 + stationIndex;
-        else if (lvType.Equals("EthP8", StringComparison.OrdinalIgnoreCase) && stationIndex is >= 0 and <= 5)
-            preferredLastOctet = 241 + stationIndex;
-
-        if (preferredLastOctet is int octet)
-        {
-            var preferred = $"{subnetPrefix}{octet}";
-            if (sameSubnet.Contains(preferred, StringComparer.Ordinal))
-                result.Add(preferred);
-        }
-
-        // If no preferred station-bound NIC matched, try remaining local NICs on the same /24 subnet.
-        if (result.Count == 0)
-            result.AddRange(sameSubnet);
-        else
-        {
-            foreach (var ip in sameSubnet)
-                if (!result.Contains(ip, StringComparer.Ordinal)) result.Add(ip);
-        }
-        return result;
+        public override string ToString() => string.IsNullOrEmpty(Name) ? Address : $"{Address} ({Name})";
     }
+
+    /// <summary>
+    /// 以太网 ping 的源地址选择结果。<see cref="Error"/> 不为空时不能 ping：
+    /// 本工位的网卡没连通或找不到，而别的工位的网卡不能借用。
+    /// </summary>
+    internal sealed record PingSourcePlan(IReadOnlyList<LocalIpv4Nic> Sources, string? Error);
+
+    private enum EthNicRole { Tx, Vlan }
+
+    // 多工位台架上每个工位有自己的网卡，连接名称固定为 DUT{n}TX（EthP7，100M TX 直连）和 DUT{n}VLAN1{n}（EthP8，T1 交换机 VLAN）。
+    [GeneratedRegex(@"^DUT(\d+)(TX|VLAN\d*)$", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    private static partial Regex StationNicNameRegex();
+
+    private static (int Station, EthNicRole Role)? IdentifyStationNicByName(LocalIpv4Nic nic)
+    {
+        var m = StationNicNameRegex().Match(nic.Name ?? "");
+        if (m.Success && int.TryParse(m.Groups[1].Value, out var n) && n >= 1)
+            return (n - 1, m.Groups[2].Value.Equals("TX", StringComparison.OrdinalIgnoreCase) ? EthNicRole.Tx : EthNicRole.Vlan);
+        return null;
+    }
+
+    /// <summary>
+    /// 识别网卡属于哪个工位（从 0 开始）、哪种角色。名字符合 DUT{n}TX / DUT{n}VLAN 时只看名字；
+    /// 没按约定命名的网卡按末位地址识别：TX 为 .231～.236，VLAN 为 .241～.246（pc-134）、.191～.196（台架4）、.221～.226（台架10）。
+    /// </summary>
+    private static (int Station, EthNicRole Role)? IdentifyStationNic(LocalIpv4Nic nic, RuntimeTuning? tuning = null)
+    {
+        if (IdentifyStationNicByName(nic) is { } byName) return byName;
+        var lastDot = nic.Address.LastIndexOf('.');
+        if (lastDot < 0 || !int.TryParse(nic.Address.AsSpan(lastDot + 1), NumberStyles.None, CultureInfo.InvariantCulture, out var octet))
+            return null;
+        // 末段规则可在「高级参数」修改；默认 TX 起始 231，VLAN 起始 241 / 191 / 221
+        var txStart = tuning?.TxNicOctetStart ?? 231;
+        if (octet >= txStart && octet < txStart + TestProject.StationCount) return (octet - txStart, EthNicRole.Tx);
+        foreach (var vlanStart in tuning?.VlanOctetStartList() ?? [241, 191, 221])
+            if (octet >= vlanStart && octet < vlanStart + TestProject.StationCount) return (octet - vlanStart, EthNicRole.Vlan);
+        return null;
+    }
+
+    private static bool MatchesConfiguredTxIp(string localIp, string? configured, out bool isFullIp)
+    {
+        var spec = (configured ?? "").Trim();
+        isFullIp = spec.Contains('.');
+        if (spec.Length == 0) return false;
+        if (isFullIp)
+            return string.Equals(localIp, spec, StringComparison.Ordinal);
+        if (!int.TryParse(spec, NumberStyles.None, CultureInfo.InvariantCulture, out var wantedOctet) || wantedOctet is < 0 or > 255)
+            return false;
+        var lastDot = localIp.LastIndexOf('.');
+        return lastDot >= 0 &&
+               int.TryParse(localIp.AsSpan(lastDot + 1), NumberStyles.None, CultureInfo.InvariantCulture, out var actualOctet) &&
+               actualOctet == wantedOctet;
+    }
+
+    private static bool MatchesStationConfiguredNic(LocalIpv4Nic nic, int stationIndex, EthNicRole role, string? configured)
+    {
+        if (!MatchesConfiguredTxIp(nic.Address, configured, out var isFullIp)) return false;
+        if (isFullIp) return true;
+        // 仅填尾号时，不抢占显式命名为其他工位或其他角色的网卡（如 DUT1VLAN11）。
+        return IdentifyStationNicByName(nic) is not { } byName || (byName.Station == stationIndex && byName.Role == role);
+    }
+
+    private static bool IsClaimedByOtherConfiguredStation(
+        LocalIpv4Nic nic, int stationIndex, EthNicRole role,
+        IReadOnlyList<string>? txIpEndP7, IReadOnlyList<string>? txIpEndP8)
+    {
+        bool MatchesOther(IReadOnlyList<string>? list, EthNicRole listRole)
+        {
+            if (list is null) return false;
+            for (var i = 0; i < list.Count; i++)
+            {
+                if (i == stationIndex && listRole == role) continue;
+                if (MatchesStationConfiguredNic(nic, i, listRole, list[i])) return true;
+            }
+            return false;
+        }
+        return MatchesOther(txIpEndP7, EthNicRole.Tx) || MatchesOther(txIpEndP8, EthNicRole.Vlan);
+    }
+
+    /// <summary>
+    /// 选 ping 的源地址。EthP7 / EthP8 只用本工位的网卡：各工位 DUT 的地址相同（都是 172.20.20.33），
+    /// 借用别的工位的网卡会 ping 到别的 DUT，得到假通过（2026-12-15 台架10 工位6 的 Ethernet-R004 就是用 DUT1 的 VLAN 通过的）。
+    /// 优先匹配 Module IP 中配置的本工位 TX IP（支持尾号或完整 IP）与本工位命名/约定网卡；
+    /// 本工位的网卡没连通时直接报错；只有没按工位命名、配置或编址的普通网卡可以代用。其他类型按同网段网卡的枚举顺序返回。
+    /// </summary>
+    internal static PingSourcePlan ResolvePingSources(
+        string lvType, string targetIp, int stationIndex, IReadOnlyList<LocalIpv4Nic> nics,
+        IReadOnlyList<string>? txIpEndP7 = null, IReadOnlyList<string>? txIpEndP8 = null, RuntimeTuning? tuning = null)
+    {
+        var lastDot = targetIp.LastIndexOf('.');
+        if (lastDot <= 0) return new([], null);
+        var subnetPrefix = targetIp[..(lastDot + 1)];
+        var sameSubnet = nics.Where(n => n.Address.StartsWith(subnetPrefix, StringComparison.Ordinal))
+            .DistinctBy(n => n.Address, StringComparer.Ordinal)
+            .ToList();
+        var up = sameSubnet.Where(n => n.IsUp).ToList();
+
+        EthNicRole? role = lvType.Equals("EthP7", StringComparison.OrdinalIgnoreCase) ? EthNicRole.Tx
+            : lvType.Equals("EthP8", StringComparison.OrdinalIgnoreCase) ? EthNicRole.Vlan
+            : null;
+        if (role is null || sameSubnet.Count == 0) return new(up, null);
+
+        var roleList = role == EthNicRole.Tx ? txIpEndP7 : txIpEndP8;
+        var ownSpec = roleList is not null && stationIndex >= 0 && stationIndex < roleList.Count ? roleList[stationIndex] : null;
+        var configuredOwn = string.IsNullOrWhiteSpace(ownSpec)
+            ? new List<LocalIpv4Nic>()
+            : sameSubnet.Where(n => MatchesStationConfiguredNic(n, stationIndex, role.Value, ownSpec)).ToList();
+        var configuredOwnUp = configuredOwn.Where(n => n.IsUp).OrderBy(n => StationNicNameRegex().IsMatch(n.Name ?? "") ? 0 : 1).ToList();
+        if (configuredOwnUp.Count > 0) return new(configuredOwnUp, null);
+
+        var identifiedOwn = sameSubnet.Where(n => IdentifyStationNic(n, tuning) is { } id && id.Station == stationIndex && id.Role == role).ToList();
+        var identifiedOwnUp = identifiedOwn.Where(n => n.IsUp).OrderBy(n => StationNicNameRegex().IsMatch(n.Name ?? "") ? 0 : 1).ToList();
+        if (identifiedOwnUp.Count > 0) return new(identifiedOwnUp, null);
+
+        var roleText = role == EthNicRole.Tx ? "TX (EthP7)" : "T1 VLAN (EthP8)";
+        var own = configuredOwn.Concat(identifiedOwn).DistinctBy(n => n.Address, StringComparer.Ordinal).ToList();
+        if (own.Count > 0)
+            return new([], $"station {stationIndex + 1} {roleText} NIC {string.Join(", ", own)} is not connected");
+
+        var generic = up.Where(n =>
+            IdentifyStationNic(n, tuning) is null &&
+            !IsClaimedByOtherConfiguredStation(n, stationIndex, role.Value, txIpEndP7, txIpEndP8)).ToList();
+        if (generic.Count > 0) return new(generic, null);
+
+        var seen = string.Join(", ", sameSubnet.Take(6)) + (sameSubnet.Count > 6 ? ", ..." : "");
+        return new([], $"no local {roleText} NIC for station {stationIndex + 1} in {subnetPrefix}x; NICs of other stations are not used ({seen})");
+    }
+
+    /// <summary>只有地址、没有网卡名时的选源，地址都视为已连通。</summary>
+    internal static List<string> ResolvePingSourceCandidates(string lvType, string targetIp, int stationIndex, IReadOnlyList<string> localIpv4s) =>
+        ResolvePingSources(lvType, targetIp, stationIndex, localIpv4s.Select(ip => new LocalIpv4Nic(ip, "", true)).ToList())
+            .Sources.Select(n => n.Address).ToList();
 
     private static async Task<(bool Ok, double RttMs, string Detail)> ExecuteMultiHomedPingAsync(
-        string lvType, string targetIp, int stationIndex, int attempts, int timeoutMs, CancellationToken ct)
+        string lvType, string targetIp, int stationIndex, int attempts, int timeoutMs, CancellationToken ct,
+        IReadOnlyList<string>? txIpEndP7 = null, IReadOnlyList<string>? txIpEndP8 = null, RuntimeTuning? tuning = null)
     {
-        var localIpv4s = System.Net.NetworkInformation.NetworkInterface.GetAllNetworkInterfaces()
-            .Where(ni => ni.OperationalStatus == OperationalStatus.Up && ni.NetworkInterfaceType != NetworkInterfaceType.Loopback)
-            .SelectMany(ni => ni.GetIPProperties().UnicastAddresses)
-            .Where(u => u.Address.AddressFamily == System.Net.Sockets.AddressFamily.InterNetwork)
-            .Select(u => u.Address.ToString())
+        // 不用 NetworkInterface.GetAllNetworkInterfaces：网卡多的台架上每次泄漏约 800 KB，见 LocalNetworkAddresses
+        var nics = FigKeyTestSuite.Core.Comm.LocalNetworkAddresses.GetUnicastAddresses(System.Net.Sockets.AddressFamily.InterNetwork)
+            .Where(a => !a.IsLoopback)
+            .Select(a => new LocalIpv4Nic(a.Address.ToString(), a.Name, a.IsUp))
             .ToList();
 
-        var sources = ResolvePingSourceCandidates(lvType, targetIp, stationIndex, localIpv4s);
+        var plan = ResolvePingSources(lvType, targetIp, stationIndex, nics, txIpEndP7, txIpEndP8, tuning);
+        if (plan.Error is not null) return (false, -1, plan.Error);
+        var sources = plan.Sources;
         if (sources.Count > 0 && OperatingSystem.IsWindows())
         {
-            // When multiple NICs share the same /24 (e.g. 172.20.20.231..236 & .241..246), pin -S <srcIp>.
+            // 同一个 /24 网段里有多块网卡（各工位的 TX、VLAN 网卡）时，用 ping -S 固定源地址。
             var maxSources = sources.Count > 1 && (lvType.Equals("EthP7", StringComparison.OrdinalIgnoreCase) || lvType.Equals("EthP8", StringComparison.OrdinalIgnoreCase))
                 ? Math.Min(sources.Count, 2)
                 : 1;
             var errors = new List<string>();
             for (var sIdx = 0; sIdx < maxSources; sIdx++)
             {
-                var srcIp = sources[sIdx];
-                var (ok, rtt, note) = await RunWindowsSourcePingAsync(srcIp, targetIp, attempts, timeoutMs, ct).ConfigureAwait(false);
-                if (ok) return (true, rtt, $"src={srcIp}, {note}");
-                errors.Add($"src={srcIp}: {note}");
+                var src = sources[sIdx];
+                var (ok, rtt, note) = await RunWindowsSourcePingAsync(src.Address, targetIp, attempts, timeoutMs, ct).ConfigureAwait(false);
+                if (ok) return (true, rtt, $"src={src}, {note}");
+                errors.Add($"src={src}: {note}");
             }
             return (false, -1, string.Join("; ", errors));
         }

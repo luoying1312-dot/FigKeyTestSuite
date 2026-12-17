@@ -67,7 +67,10 @@ public partial class MainViewModel
 {
     public const int CycleTabIndex = 11;
     private const string NoSheet = "(None)";
-    private const int MaxCycleResultRows = 2000;
+    /// <summary>循环 / IO 模式下界面结果表最多保留的行数（「高级参数」可改，默认 2000）。</summary>
+    private int MaxCycleResultRows => (Project.Uts?.Tuning ?? new RuntimeTuning()).MaxCycleResultRows;
+    /// <summary>当前循环按阶段计次（IO 切换模式）：界面序号每个阶段从 1 开始，休眠静态电流逐次往后追加不清屏。</summary>
+    private bool _cycleCountsPerPhase;
 
     private PowerCyclePlan? _cyclePlan;
     private BenchConfig _bench = BenchConfig.CreateTemplate();
@@ -144,7 +147,8 @@ public partial class MainViewModel
         LoadBench();
         return _benchLoadError;
     }
-    public string TestLogDir => ReportService.GetDirectoryPath(Project.ReportDirectory);
+    /// <summary>测试数据根目录；模拟测试时改为其中的 Simulation 子目录，和实机数据分开。</summary>
+    public string TestLogDir => IsSimulationActive ? SimulationLogDir : ReportService.GetDirectoryPath(Project.ReportDirectory);
 
     public static string SystemVersion => "FigKeyTestSuite_" + SoftwareVersionBadge;
 
@@ -166,6 +170,8 @@ public partial class MainViewModel
         }
         Project.Uts.EnsureStationBts();
         _bench.ApplyUtsStationBindings(Project.Uts, Project.Stations);
+        // 模拟测试：在内存里补齐仿真用的 UDS / DCAN(U) 路由，让脚本里的诊断步骤也能交给仿真 ECU；不写回 Bench.json
+        if (IsSimulationActive) _bench.PrepareForSimulation(Math.Max(6, Project.Stations.Count));
         Hub.Bench = _bench;
         if (_stationManager is not null)
             foreach (var runtime in _stationManager.Stations) runtime.Hub.Bench = _bench;
@@ -629,13 +635,16 @@ public partial class MainViewModel
         return false;
     }
 
-    private bool TryReadCycleInputs(out int rounds, out int startRound, out double interval, out double scale)
+    /// <param name="allowUnlimited">IO 切换模式下允许 0 轮，表示不限轮数，按 IO 一直切换直到手动停止。</param>
+    private bool TryReadCycleInputs(out int rounds, out int startRound, out double interval, out double scale, bool allowUnlimited = false)
     {
         startRound = 1;
         interval = scale = 0;
-        if (!int.TryParse(LoopCountText, out rounds) || rounds < 1)
-            return CycleInputError(Loc.T("Cycle.Err.RoundsMin"), "Enter a whole number of rounds of at least 1 for the cycle test.");
-        if (!int.TryParse(CycleStartText, out startRound) || startRound < 1 || startRound > rounds)
+        if (!int.TryParse(LoopCountText, out rounds) || rounds < (allowUnlimited ? 0 : 1))
+            return allowUnlimited
+                ? CycleInputError(Loc.T("Script.Start.RoundsInvalid"), "Enter a nonnegative whole number of rounds. Use 0 for unlimited rounds.")
+                : CycleInputError(Loc.T("Cycle.Err.RoundsMin"), "Enter a whole number of rounds of at least 1 for the cycle test.");
+        if (!int.TryParse(CycleStartText, out startRound) || startRound < 1 || (rounds > 0 && startRound > rounds))
             return CycleInputError(Loc.F("Cycle.Err.StartRange", rounds), $"Enter a start cycle between 1 and {rounds}.");
         const NumberStyles styles = NumberStyles.AllowDecimalPoint | NumberStyles.AllowLeadingWhite | NumberStyles.AllowTrailingWhite;
         if (!double.TryParse(CycleIntervalText, styles, CultureInfo.InvariantCulture, out interval) || !double.IsFinite(interval) || interval < 0)
@@ -688,20 +697,34 @@ public partial class MainViewModel
             MessageBoxResult.No) == MessageBoxResult.Yes;
     }
 
-    private async Task RunCycleAsync()
+    /// <summary>启用了 IO 测试/休眠切换、实机运行、但没有加载电源脚本：开始时也走循环流程，由 IO 切换测试和休眠。</summary>
+    private bool UsesIoWorkSleepWithoutPowerConfig =>
+        !HasCycle && !Project.UseSimulation && Project.Uts is { SleepIoEnabled: true } && _script is not null;
+
+    /// <summary>IO 切换模式下各阶段的步骤：准备表默认 Initial，休眠表默认 Sleep（循环计划页里指定了就用指定的）。</summary>
+    private CycleSequences BuildIoWorkSleepSequences(TestScript script)
+    {
+        var leaves = AllLeaves().ToList();
+        var chosen = leaves.Where(l => l.IsChecked == true).Select(l => l.Id).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        var prepare = IoWorkSleepPlan.ResolveSheet(script, script.IsOriginalWorkbook ? SheetName(CyclePrepareSheet) : "", IoWorkSleepPlan.DefaultPrepareSheet);
+        var sleep = IoWorkSleepPlan.ResolveSheet(script, script.IsOriginalWorkbook ? SheetName(CycleSleepSheet) : "", IoWorkSleepPlan.DefaultSleepSheet);
+        return CycleSequences.Build(script, leaves.Select(l => l.Definition!), prepare, sleep, Project.CycleSleepRepeatRow, item => chosen.Contains(item.Id));
+    }
+
+    private async Task RunCycleAsync(bool ioWorkSleep = false)
     {
         LastCycleSummary = null;
         var profile = SelectedProfile;
-        var plan = _cyclePlan;
+        var plan = ioWorkSleep ? IoWorkSleepPlan.Create() : _cyclePlan;
         var script = _script;
-        if (profile is null || plan is null || IsRunning || _loading || IsShuttingDown) return;
+        if (profile is null || plan is null || IsRunning || _loading || IsShuttingDown || !CanStartWithCurrentPowerState()) return;
         if (!IsDv || script is null)
         {
             CycleInputError(Loc.T("Cycle.Err.RequiresDv"), "The cycle test needs a DV sequence. Load the original bench workbook first.");
             return;
         }
-        if (!TryReadCycleInputs(out var rounds, out var startRound, out var interval, out var scale)) return;
-        if (Project.CycleRoundsOverride != rounds)
+        if (!TryReadCycleInputs(out var rounds, out var startRound, out var interval, out var scale, allowUnlimited: ioWorkSleep)) return;
+        if (!ioWorkSleep && Project.CycleRoundsOverride != rounds)
         {
             Project.CycleRoundsOverride = rounds;
             MarkProjectDirty();
@@ -717,14 +740,34 @@ public partial class MainViewModel
             SelectedTab = StationTabIndex;
             return;
         }
-        RefreshCyclePlan();
+        if (!ioWorkSleep) RefreshCyclePlan();
         CycleSequences sequences;
-        try { sequences = BuildCycleSequences(script); }
+        try { sequences = ioWorkSleep ? BuildIoWorkSleepSequences(script) : BuildCycleSequences(script); }
         catch (ScriptFormatException e)
         {
             Info("ERROR", e.Message);
             LastCycleError = e.Message;
             return;
+        }
+        if (ioWorkSleep)
+        {
+            // 没有休眠步骤就无法按 IO 让产品休眠：不开始，说明原因
+            if (sequences.Executable(CycleStage.SleepEnter).Count + sequences.Executable(CycleStage.SleepRepeat).Count == 0)
+            {
+                var msg = Loc.T("Cycle.Err.IoNoSleepSheet");
+                Info("WARN", "IO work/sleep switching is enabled but the script has no sleep steps (no 'Sleep' sheet and no sleep sheet chosen on the Cycle Plan page). " +
+                             "Load a workbook with a Sleep sheet (e.g. the LOOP script) or turn the IO switching off.");
+                RunInfoText = msg;
+                LastCycleError = msg;
+                return;
+            }
+            plan = IoWorkSleepPlan.Create(IoWorkSleepPlan.NominalVoltage(sequences.Executable(CycleStage.Prepare)));
+        }
+        _cycleCountsPerPhase = plan.CountPassesPerPhase;
+        if (ioWorkSleep)
+        {
+            Info("INFO", $"IO work/sleep mode (no power config loaded): prepare sheet '{(sequences.PrepareSheet.Length > 0 ? sequences.PrepareSheet : "(none)")}', " +
+                         $"sleep sheet '{sequences.SleepSheet}', rounds {(rounds > 0 ? rounds.ToString(CultureInfo.InvariantCulture) : "unlimited")}");
         }
         var execCount = sequences.Executable(CycleStage.Prepare).Count
             + sequences.Executable(CycleStage.Work).Count
@@ -780,6 +823,7 @@ public partial class MainViewModel
             SelectedTab = DefaultTab;
         try
         {
+            await _ethPollTask.WaitAsync(ct);
             LoadBench();
             if (!Project.UseSimulation && _benchLoadError.Length > 0)
             {
@@ -794,8 +838,9 @@ public partial class MainViewModel
             var manager = _stationManager ?? throw new InvalidOperationException("Station runtime is not ready");
             var enabled = Stations.Where(s => s.Enabled).ToList();
             useDmcPower = !_bench.Power.Confirmed && _bench.HasVerifiedDmcPower(enabled.Select(s => s.Index));
-            cycleCommandRelayLines = !Project.UseSimulation && !useDmcPower ? plan.DeclaredLines : null;
-            if (!Project.UseSimulation)
+            cycleCommandRelayLines = !Project.UseSimulation && !useDmcPower && !ioWorkSleep ? plan.DeclaredLines : null;
+            // IO 切换模式不由软件切电源和继电器（交给 Initial / Sleep 表），和普通测试一样不需要电源继电器接线图确认
+            if (!Project.UseSimulation && !ioWorkSleep)
             {
                 var problems = useDmcPower
                     ? (manager.Bench.HasPowerSupply
@@ -829,7 +874,7 @@ public partial class MainViewModel
                 station.OnStarted();
             }
             Results.Clear();
-            PassCount = FailCount = WarnCount = 0;
+            PassCount = FailCount = WarnCount = StepWarningCount = 0;
             foreach (var leaf in AllLeaves()) leaf.Status = TestStatus.NotRun;
             foreach (var leaf in AuxLeaves()) leaf.Status = TestStatus.NotRun;
             foreach (var n in SidebarNodes) n.RefreshGroupStatus();
@@ -851,16 +896,18 @@ public partial class MainViewModel
 
             CaptureSelection();
             var projectSnapshot = Project.Clone();
-            projectSnapshot.UseSimulation = AllowCliSimulation;
+            projectSnapshot.UseSimulation = IsSimulationActive;
             // 只生成 PDF_Log 下的测试项汇总 PDF，不生成按工位的 Reports 报告
             projectSnapshot.ReportPdf = false;
             projectSnapshot.ReportExcel = false;
             var cycleStations = enabled.Select(s => new CycleStation(s.Index, ResolveStationDut(s.Index), manager.Stations.First(r => r.Index == s.Index).Hub)).ToList();
             relays = Project.UseSimulation
                 ? new SimulatedRelayBoard()
-                : useDmcPower
-                    ? new DmcCycleRelayBoard(enabled.Select(s => _bench.Station(s.Index)!.DmcManual!).ToList())
-                    : new CommandRelayBoard(_bench.Power);
+                : ioWorkSleep
+                    ? null // 结束时的继电器复位由 FinishAutomaticPowerAsync 按台架设置处理，与普通测试一致
+                    : useDmcPower
+                        ? new DmcCycleRelayBoard(enabled.Select(s => _bench.Station(s.Index)!.DmcManual!).ToList())
+                        : new CommandRelayBoard(_bench.Power);
             IPowerSupply? powerSupply = manager.Bench.PowerSupply;
             var runner = new CycleRunner(profile, projectSnapshot, powerSupply, relays, _debugRegistry, Store);
             var configs = projectSnapshot.Stations;
@@ -880,11 +927,15 @@ public partial class MainViewModel
             {
                 Rounds = rounds,
                 StartRound = startRound,
-                RoundsSource = rounds == tableRounds ? "cycle table Cycle No." : "operator setting, overrides the cycle table",
+                RoundsSource = ioWorkSleep
+                    ? rounds > 0 ? "operator setting (IO work/sleep mode)" : "operator setting 0 = unlimited (IO work/sleep mode)"
+                    : rounds == tableRounds ? "cycle table Cycle No." : "operator setting, overrides the cycle table",
                 DefaultIntervalSec = interval, TimeScale = scale, LogRoot = TestLogDir,
                 DurationLimit = CliCycleDurationLimit,
                 SequencePath = script.Path, CyclePath = plan.Path, SystemVersion = VersionBadgeText,
-                TestName = ResolveTestName(script.Path, $"{Path.GetFileNameWithoutExtension(script.Name)} + {Path.GetFileNameWithoutExtension(plan.Name)}"),
+                TestName = ResolveTestName(script.Path, ioWorkSleep
+                    ? Path.GetFileNameWithoutExtension(script.Name)
+                    : $"{Path.GetFileNameWithoutExtension(script.Name)} + {Path.GetFileNameWithoutExtension(plan.Name)}"),
                 Environment = CurrentEnvironmentReading,
                 SlotDuts = ResolveSlotDuts(),
                 SaveCanLog = true,
@@ -893,16 +944,30 @@ public partial class MainViewModel
                     ? TestDataFormat.CcuV17 : TestDataFormat.Template,
                 NormalEnd = _bench.Power.NormalEnd, AbortEnd = _bench.Power.AbortEnd,
                 SettleMs = _bench.Power.SettleMs,
+                // 仿真时不动真实串口；禁用时完全不打开 COM 口，按循环表定时切换
+                WorkSleepSignal = !Project.UseSimulation && Project.Uts is { SleepIoEnabled: true } io
+                    ? new ZhongshengIoModule(io.SleepIoPort, io.SleepIoBaudRate, io.SleepIoSlaveId, io.SleepIoInputAddress, io.SleepIoWorkWhenHigh)
+                    : null,
+                // 「高级参数」：IO 轮询间隔与防抖次数
+                WorkSleepPollInterval = TimeSpan.FromMilliseconds((Project.Uts?.Tuning ?? new RuntimeTuning()).IoPollIntervalMs),
+                WorkSleepDebounceReads = (Project.Uts?.Tuning ?? new RuntimeTuning()).IoDebounceReads,
             };
             options.Notes.Add($"Bench configuration: {BenchPath}");
             options.Notes.Add(Project.UseSimulation ? "Mode: simulation" : "Mode: hardware");
+            options.Notes.Add(options.WorkSleepSignal is { } workSignal
+                ? $"Work/sleep switching: by input {workSignal.Description}; Work=ON phases run while it reads test, Work=OFF phases while it reads sleep"
+                : $"Work/sleep switching: by the cycle table dwell times{(Project.Uts?.SleepIoEnabled == true ? " (IO input enabled but not used in simulation)" : "")}");
+            if (ioWorkSleep)
+                options.Notes.Add($"IO work/sleep mode: no power config loaded. Test phase = prepare sheet '{(sequences.PrepareSheet.Length > 0 ? sequences.PrepareSheet : "(none)")}' then the checked groups, repeated; " +
+                                  $"sleep phase = sheet '{sequences.SleepSheet}' entry once, then the quiescent-current part repeated. Supply and relays are switched only by those steps.");
             options.Notes.Add("UDS nodes: " + string.Join("; ", _bench.UdsNodes.OrderBy(n => n.Key).Select(n =>
                 n.Value.IsUsable ? $"UDS{n.Key} CAN{n.Value.CanChannel} 0x{n.Value.RequestId:X}/0x{n.Value.ResponseId:X} DL{n.Value.TxDataLength}" : $"UDS{n.Key} not confirmed")));
             options.Notes.Add($"DBC: {(string.IsNullOrWhiteSpace(_bench.Dbc.Path) ? "not provided" : _bench.ResolveDbcPath() + $" on CAN{_bench.Dbc.CanChannel}")}");
 
-            var effectiveRounds = rounds - startRound + 1;
+            var effectiveRounds = rounds > 0 ? rounds - startRound + 1 : 0;
             var total = TimeSpan.FromTicks((long)(plan.RoundDwell.Ticks * effectiveRounds / scale));
             ResetLiveTelemetry();
+            ShowingPowerProgress = true;
             cycleStartAt = DateTime.Now;
             TestStartText = cycleStartAt.ToString("yyyy/MM/dd HH:mm:ss");
             EstimatedEndText = total > TimeSpan.Zero ? (cycleStartAt + total).ToString("yyyy/MM/dd HH:mm:ss") : "—";
@@ -910,7 +975,9 @@ public partial class MainViewModel
             StepRemainingTimeText = FormatHourMin(total);
             clock.Start();
             _cycleTimer = new DispatcherTimer(TimeSpan.FromMilliseconds(250), DispatcherPriority.Normal, (_, _) => UpdateCycleClock(clock, cycleStartAt, total), _ui);
-            RunInfoText = Loc.F("Cycle.Run.Started", plan.Name, rounds, scale > 1 ? Loc.F("Cycle.Run.TimeScaleSuffix", scale) : "");
+            RunInfoText = Loc.F("Cycle.Run.Started", ioWorkSleep ? Loc.T("Cycle.IoPlanName") : plan.Name,
+                rounds > 0 ? rounds.ToString(CultureInfo.InvariantCulture) : Loc.T("Cycle.RoundsUnlimited"),
+                scale > 1 ? Loc.F("Cycle.Run.TimeScaleSuffix", scale) : "");
             ct.ThrowIfCancellationRequested();
             cycleOwnsSupply = true;
             summary = await Task.Run(() => runner.RunAsync(plan, sequences, cycleStations, options, ct), CancellationToken.None);
@@ -946,22 +1013,7 @@ public partial class MainViewModel
                 bool shutdownSucceeded;
                 if (needShutdown)
                 {
-                    var retryCommandLines = cycleEndStateFailed ? cycleCommandRelayLines : null;
-                    try
-                    {
-                        shutdownSucceeded = await ShutdownAutoPowerAsync(endState.PowerOff, endState.RelaysOff, retryCommandLines);
-                    }
-                    catch (Exception ex)
-                    {
-                        shutdownSucceeded = false;
-                        Info("ERROR", "Hardware shutdown failed: " + ex.Message);
-                    }
-                    _shutdownTracker.RecordAttempt(
-                        shutdownSucceeded,
-                        endState.PowerOff,
-                        endState.RelaysOff,
-                        "Cycle test hardware power-off or relay reset could not be confirmed.",
-                        cycleCommandRelayLines);
+                    shutdownSucceeded = await FinishAutomaticPowerAsync(endState, cycleEndStateFailed ? cycleCommandRelayLines : null);
                 }
                 else
                 {
@@ -974,14 +1026,16 @@ public partial class MainViewModel
                 EstimatedEndText = DateTime.Now.ToString("yyyy/MM/dd HH:mm:ss");
                 StepTotalTimeText = FormatHourMin(clock.Elapsed);
                 StepRemainingTimeText = "00:00:00";
-                CurrentStepRemainingTimeText = "0Hour:0Minute";
+                CurrentStepRemainingTimeText = ShowingPowerProgress ? "00:00:00" : "—";
                 foreach (var station in _runStations)
                 {
+                    if (_stationCycleUi.TryGetValue(station.Index, out var finalPhase))
+                        station.LastPhaseCounter = finalPhase.StepCounterText;
                     station.CommitRoundResult(aborted: summary is null || summary.Aborted);
                     station.IsBusy = false;
                     station.AbortRunningStep();
                     if (station.Overall != "Running") continue;
-                    station.Overall = summary is null ? OverallText : station.FailCount > 0 ? "FAIL" : summary.Overall;
+                    station.Overall = summary?.StationVerdict(station.Index) ?? OverallText;
                     station.CurrentStep = Loc.T(summary is { Aborted: true } ? "Cycle.StationAborted" : "Cycle.StationFinished");
                     station.BatchPercent = summary is { Aborted: false, Error.Length: 0 } ? 100 : station.BatchPercent;
                     station.BatchPercentText = $"{station.BatchPercent:0}%";
@@ -1003,7 +1057,9 @@ public partial class MainViewModel
                         "N/A" => Loc.T("Cycle.Result.NA"),
                         var other => other,
                     };
-                    RunInfoText = Loc.F("Cycle.Run.FinishedSummary", summary.RoundsCompleted, summary.RoundsPlanned, result, summary.PassSteps, summary.FailSteps) +
+                    RunInfoText = Loc.F("Cycle.Run.FinishedSummary", summary.RoundsCompleted,
+                                      summary.RoundsPlanned > 0 ? summary.RoundsPlanned.ToString(CultureInfo.InvariantCulture) : Loc.T("Cycle.RoundsUnlimited"),
+                                      result, summary.PassSteps, summary.FailSteps) +
                                   (summary.NotExecutedSteps > 0 ? Loc.F("Cycle.Run.MissingSkippedSuffix", summary.NotExecutedSteps) : "") +
                                   (summary.IncompletePhases > 0 ? Loc.F("Cycle.Run.IncompletePassSuffix", summary.IncompletePhases) : "") +
                                   Loc.F("Cycle.Run.ElapsedLogSuffix", FormatElapsed(clock.Elapsed), summary.LogDirectory);
@@ -1062,7 +1118,7 @@ public partial class MainViewModel
                 IsPaused = false;
                 CanPause = false;
                 ClearActiveRunningStep();
-                CurrentStepCounterText = "0 / 0";
+                CurrentStepCounterText = SelectedStation?.StepCounter ?? "—";
                 _stationCycleUi.Clear();
                 _cycleStageTotals.Clear();
                 _cycleFirstItemIds.Clear();
@@ -1078,19 +1134,68 @@ public partial class MainViewModel
         }
     }
 
-    private async Task<bool> ShutdownAutoPowerAsync(bool powerOff = true, bool relaysOff = true, IReadOnlyList<string>? commandRelayLines = null)
+    private bool CanStartWithCurrentPowerState()
+    {
+        if (IsSimulationActive || !_shutdownTracker.HasPendingFailure) return true;
+        RunInfoText = Loc.T("Run.PendingHardwareShutdown");
+        OverallText = "ERROR";
+        Info("ERROR", RunInfoText);
+        return false;
+    }
+
+    private async Task<bool> FinishAutomaticPowerAsync(OutputEndState endState, IReadOnlyList<string>? commandRelayLines = null)
+    {
+        var simulation = IsSimulationActive;
+        var supplies = new HashSet<IPowerSupply>();
+        if (endState.PowerOff)
+        {
+            if (_stationManager?.Bench.PowerSupply is { } shared) supplies.Add(shared);
+            if (Hub.PowerSupply is { } single) supplies.Add(single);
+            if (_stationManager is not null)
+                foreach (var runtime in _stationManager.Stations)
+                    if (runtime.Hub.PowerSupply is { } stationSupply) supplies.Add(stationSupply);
+        }
+        var boards = new Dictionary<int, DmcManualConfig>();
+        if (endState.RelaysOff && !simulation)
+        {
+            foreach (var station in _runStations)
+                if (_bench.Station(station.Index)?.DmcManual is { ModuleId: >= 0 } dmc && !string.IsNullOrWhiteSpace(dmc.Port))
+                    boards[station.Index] = dmc;
+        }
+        var success = false;
+        try
+        {
+            success = await ShutdownAutoPowerAsync(endState.PowerOff, endState.RelaysOff, supplies, boards, commandRelayLines);
+        }
+        catch (Exception error)
+        {
+            Info("ERROR", "Hardware shutdown failed: " + error.Message);
+        }
+        if (!simulation && !success)
+        {
+            PowerBenchConfig? commandBoard = null;
+            if (commandRelayLines is { Count: > 0 })
+            {
+                commandBoard = new PowerBenchConfig
+                {
+                    RelayAddress = ScpiSessions.ResolveConfiguredAddress(_bench.Power.RelayAddress),
+                    Lines = new(_bench.Power.Lines, StringComparer.OrdinalIgnoreCase)
+                };
+            }
+            var targets = new HardwareShutdownTargets(ProjectPath, supplies.OfType<ScpiBench>().Select(s => s.ShutdownTarget).ToArray(),
+                boards, commandBoard);
+            _shutdownTracker.RecordAttempt(false, endState.PowerOff, endState.RelaysOff,
+                Loc.T("Run.PendingHardwareShutdown"), commandRelayLines, targets);
+        }
+        return success;
+    }
+
+    private async Task<bool> ShutdownAutoPowerAsync(bool powerOff, bool relaysOff, HashSet<IPowerSupply> psus,
+        Dictionary<int, DmcManualConfig> boards, IReadOnlyList<string>? commandRelayLines)
     {
         var offSucceeded = true;
         if (powerOff)
         {
-            var psus = new HashSet<IPowerSupply>();
-            if (_stationManager?.Bench.PowerSupply is { } sharedPsu) psus.Add(sharedPsu);
-            if (Hub?.PowerSupply is { } singlePsu) psus.Add(singlePsu);
-            if (_stationManager is not null)
-            {
-                foreach (var r in _stationManager.Stations)
-                    if (r.Hub.PowerSupply is { } stPsu) psus.Add(stPsu);
-            }
             offSucceeded = await InstrumentCommands.SwitchOffAsync(psus, Info);
             if (psus.Count == 0)
                 Info(Project.UseSimulation ? "INFO" : "WARN", "No power supply is connected, so no output OFF command was sent.");
@@ -1102,19 +1207,15 @@ public partial class MainViewModel
         if (relaysOff && !Project.UseSimulation)
         {
             var relayBoards = new List<(string Station, Action Reset)>();
-            foreach (var station in _runStations)
-            {
-                var dmc = _bench.Station(station.Index)?.DmcManual;
-                if (dmc is null || string.IsNullOrWhiteSpace(dmc.Port) || dmc.ModuleId < 0) continue;
-                relayBoards.Add((station.DisplayName, () => dmc.OperateRelays("RESET", false, CancellationToken.None)));
-            }
+            foreach (var (index, dmc) in boards)
+                relayBoards.Add(($"Module {index + 1}", () => dmc.OperateRelays("RESET", false, CancellationToken.None)));
             relaysReset = await InstrumentCommands.ResetRelaysAsync(relayBoards, Info);
             if (relayBoards.Count == 0)
                 Info("INFO", "No DMC relay board is configured for the run stations, so KL30 / IGON relays were not reset.");
             else if (relaysReset)
                 Info("INFO", $"DMC relays reset (KL30 / IGON OFF) on {relayBoards.Count} station(s).");
 
-            if (commandRelayLines is { Count: > 0 } && !string.IsNullOrWhiteSpace(_bench.Power.RelayAddress))
+            if (commandRelayLines is { Count: > 0 })
             {
                 try
                 {
@@ -1202,14 +1303,16 @@ public partial class MainViewModel
             _memoryWatchdog.MaybeCompactBetweenRounds();
         }
         var phase = state.Phase;
-        CycleRoundText = Loc.F("Progress.RoundOfTotal", state.Round, state.TotalRounds);
+        CycleRoundText = state.TotalRounds > 0
+            ? Loc.F("Progress.RoundOfTotal", state.Round, state.TotalRounds)
+            : Loc.F("Progress.Round", state.Round);
         CyclePhaseText = $"{phase.Step}（{state.PhaseIndex} / {state.PhaseCount}）";
-        CycleVoltageText = $"{phase.Voltage:0.###} V";
+        CycleVoltageText = phase.ApplySupply || phase.Voltage > 0 ? $"{phase.Voltage:0.###} V" : "—";
         _latestBusVolt = phase.Voltage;
         LiveVoltText = $"{phase.Voltage:0.00}";
         _ = PollLiveTelemetryAsync(force: true);
         CycleWorkText = Loc.T(phase.Work ? "Cycle.WorkOn" : "Cycle.WorkOff");
-        CycleLinesText = phase.LinesText;
+        CycleLinesText = phase.ApplySupply ? phase.LinesText : Loc.T("Cycle.LinesByScript");
         foreach (var station in _runStations) station.CurrentStep = Loc.F("Cycle.StationStage", phase.Step, Loc.T(phase.Work ? "Cycle.StageWork" : "Cycle.StageSleep"));
 
         var sleepFirstTotal = _cycleStageTotals.GetValueOrDefault(CycleStage.SleepEnter) > 0
@@ -1225,7 +1328,8 @@ public partial class MainViewModel
             st.Stage = null;
             st.SleepPass = 0;
             st.WorkPass = 0;
-            if (isNewRound) st.SequenceNo = Math.Max(st.SequenceNo + 1, state.Round);
+            if (_cycleCountsPerPhase) st.SequenceNo = 1;
+            else if (isNewRound) st.SequenceNo = Math.Max(st.SequenceNo + 1, state.Round);
             else if (st.SequenceNo <= 0) st.SequenceNo = state.Round;
             st.StepIndex = 0;
             st.StepTotal = phase.Work ? _cycleStageTotals.GetValueOrDefault(CycleStage.Work) : sleepFirstTotal;
@@ -1234,16 +1338,16 @@ public partial class MainViewModel
             st.IsSleepingPhase = !phase.Work;
             st.ActiveGroupTitle = !phase.Work && _cycleSleepGroupNode is not null ? _cycleSleepGroupNode.Title : "";
             st.Badge = !phase.Work ? Loc.T("Cycle.Badge.SleepPrep") : "";
-            st.StepCounterText = !phase.Work
-                ? Loc.F("Cycle.Counter.Sleep", 0, Math.Max(0, st.StepTotal))
-                : $"0 / {Math.Max(0, st.StepTotal)}";
+            st.StepCounterText = st.StepTotal <= 0
+                ? Loc.F("Cycle.StationStage", phase.Step, Loc.T(phase.Work ? "Cycle.StageWork" : "Cycle.StageSleep"))
+                : !phase.Work ? Loc.F("Cycle.Counter.Sleep", 0, st.StepTotal) : $"0 / {st.StepTotal}";
         }
         if (SelectedStation is { } sel && _stationCycleUi.ContainsKey(sel.Index))
             SyncCycleUiToSidebar(sel, forceScroll: !phase.Work);
 
         var (phaseTotal, phaseRemaining) = GetPhaseTiming(state);
-        CurrentStepTotalTimeText = FormatStepHourMinute(phaseTotal);
-        CurrentStepRemainingTimeText = FormatStepHourMinute(phaseRemaining);
+        CurrentStepTotalTimeText = state.InputControlled ? "—" : FormatPhaseTime(phaseTotal);
+        CurrentStepRemainingTimeText = state.InputControlled ? Loc.T("Cycle.WaitingForInput") : FormatPhaseTime(phaseRemaining);
     }
 
     private void UpdateCycleClock(Stopwatch clock, DateTime startAt, TimeSpan total)
@@ -1255,13 +1359,21 @@ public partial class MainViewModel
         if (_cycleState is { } state)
         {
             var (phaseTotal, remaining) = GetPhaseTiming(state);
-            CycleRemainingText = remaining > TimeSpan.Zero ? FormatRemaining(remaining) : Loc.T("Cycle.TimeReached");
-            CurrentStepTotalTimeText = FormatStepHourMinute(phaseTotal);
-            CurrentStepRemainingTimeText = FormatStepHourMinute(remaining);
+            CurrentStepTotalTimeText = FormatPhaseTime(phaseTotal);
+            CurrentStepRemainingTimeText = FormatPhaseTime(remaining);
+            if (state.InputControlled)
+            {
+                // 由 DI 切换信号结束的阶段没有固定结束时刻
+                CurrentStepTotalTimeText = "—";
+                CurrentStepRemainingTimeText = Loc.T("Cycle.WaitingForInput");
+                CycleRemainingText = CurrentStepRemainingTimeText;
+            }
+            else
+                CycleRemainingText = remaining > TimeSpan.Zero ? CurrentStepRemainingTimeText : Loc.T("Cycle.TimeReached");
         }
 
         StepTotalTimeText = FormatHourMin(total > elapsed ? total : elapsed);
-        StepRemainingTimeText = FormatHourMin(overallRemaining);
+        StepRemainingTimeText = FormatPhaseTime(overallRemaining);
         EstimatedEndText = total > TimeSpan.Zero ? (startAt + total).ToString("yyyy/MM/dd HH:mm:ss") : "—";
         if (IsRunning)
             _ = PollLiveTelemetryAsync();
@@ -1292,9 +1404,6 @@ public partial class MainViewModel
         return (total, remaining);
     }
 
-    private static string FormatRemaining(TimeSpan t) =>
-        t.TotalHours >= 1 ? $"{(int)t.TotalHours}:{t.Minutes:00}:{t.Seconds:00}" : $"{t.Minutes:00}:{t.Seconds:00}";
-
     private void OnCycleItemStarted(StationViewModel station, TestItemDefinition item, CycleStage stage)
     {
         if (!_stationCycleUi.TryGetValue(station.Index, out var st))
@@ -1314,7 +1423,8 @@ public partial class MainViewModel
                 if (st.SequenceNo <= 0) st.SequenceNo = _cycleState?.Round ?? 1;
                 else if (restarted) st.SequenceNo++;
                 st.StepIndex = 1;
-                if (restarted) RefreshUiForNewCyclePass(station, clearAux: false);
+                // IO 切换模式：静态电流逐次往后追加，不清屏
+                if (restarted && !_cycleCountsPerPhase) RefreshUiForNewCyclePass(station, clearAux: false);
             }
             else st.StepIndex++;
         }
@@ -1385,13 +1495,6 @@ public partial class MainViewModel
         if (stage != CycleStage.Work)
             st.AuxItemStatus[item.Id] = TestStatus.Running;
 
-        var activeGroup = stage == CycleStage.Prepare
-            ? (string.IsNullOrWhiteSpace(_cyclePrepareGroupNode?.Title) ? "Initial" : _cyclePrepareGroupNode.Title)
-            : stage is CycleStage.SleepEnter or CycleStage.SleepRepeat
-                ? (string.IsNullOrWhiteSpace(_cycleSleepGroupNode?.Title) ? "Sleep" : _cycleSleepGroupNode.Title)
-                : item.Group;
-        UpdateActiveRunningStep(station.DisplayName, item, activeGroup);
-
         if (!ReferenceEquals(station, SelectedStation)) return;
         CycleItemText = $"{station.DisplayName}：{station.CurrentStep}";
         SyncCycleUiToSidebar(station, forceScroll: stage is CycleStage.SleepEnter or CycleStage.SleepRepeat);
@@ -1399,8 +1502,9 @@ public partial class MainViewModel
 
     private void OnCycleItemFinished(StationViewModel station, TestItemDefinition item, TestResult result, CycleStage stage)
     {
+        if (result.Status == TestStatus.Warn) StepWarningCount++;
         // 长时间循环会产生大量结果：界面只保留当前轮次结果，完整记录在 TestLog 的数据文件里
-        if (station.Results.Count >= MaxCycleResultRows) station.Results.RemoveAt(0);
+        for (var cap = MaxCycleResultRows; station.Results.Count >= cap;) station.Results.RemoveAt(0);
         var seqNo = _stationCycleUi.TryGetValue(station.Index, out var uiState) && uiState.SequenceNo > 0
             ? uiState.SequenceNo
             : (_cycleState?.Round ?? 1);
@@ -1449,7 +1553,7 @@ public partial class MainViewModel
             UpdateActiveRunningStep(station.DisplayName, item, sleepGroup);
         }
 
-        if (Results.Count >= MaxCycleResultRows) Results.RemoveAt(0);
+        for (var cap = MaxCycleResultRows; Results.Count >= cap;) Results.RemoveAt(0);
         Results.Add(row);
         if (SelectedResult is null) SelectedResult = row;
     }
@@ -1485,6 +1589,16 @@ public partial class MainViewModel
         }
 
         var activeLeaf = !string.IsNullOrEmpty(st.ActiveItemId) ? FindSidebarLeafNode(st.ActiveItemId) : null;
+        if (IsRunning)
+        {
+            if (activeLeaf?.Definition is { } item)
+                UpdateActiveRunningStep(station.DisplayName, item, st.ActiveGroupTitle);
+            else
+            {
+                ActiveRunningModule = station.DisplayName;
+                CurrentItemText = CurrentItemToolTip = station.CurrentStep;
+            }
+        }
         if (activeLeaf is not null)
         {
             if (st.ActiveItemRunning)

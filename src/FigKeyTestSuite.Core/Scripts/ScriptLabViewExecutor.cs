@@ -113,26 +113,41 @@ public sealed partial class ScriptLabViewExecutor : ITestExecutor
         if (lvType.Equals("Power", StringComparison.OrdinalIgnoreCase))
         {
             var volts = ParsePowerVoltage(command);
-            var power = ctx.Hub.PowerSupply;
-            if (power is null && ctx.Hub.SharedBench is { HasPowerSupply: true })
+            var bench = ctx.Hub.PowerSupply is { } power ? new SharedBenchCoordinator(power, null) : ctx.Hub.SharedBench;
+            result.Measurements.Add(Measurement.Number("Voltage setpoint", volts, "V", null, null, false));
+            if (bench is not { HasPowerSupply: true })
             {
-                // 共享电源会同时改变所有工位的供电：等并行的工位都走到这一步再统一调压
-                await ctx.Hub.SharedBench.SetSharedVoltageAsync(ctx.StationIndex, volts, ct).ConfigureAwait(false);
-                if (!ctx.Simulated && item.Params.GetString("src_sheet") is "BUB_Sleep_8V" or "BUB_Sleep_N")
-                    await Task.Delay(500, ct).ConfigureAwait(false);
-                result.Measurements.Add(Measurement.Number("Voltage setpoint", volts, "V", null, null, true));
-                result.JudgeFromMeasurements();
+                if (!ctx.Simulated)
+                    throw new TestSetupException("Configure a programmable power supply to set its voltage.");
+                result.JudgeFromMeasurements($"[SIM] Power supply set to {volts:0.###} V");
                 return;
             }
-            if (power is null)
-                throw new TestSetupException("Configure a programmable power supply to set its voltage.");
-            await power.SetVoltageAsync(volts, ct).ConfigureAwait(false);
-            // 与共享电源一致：设好电压后打开输出，未加载电源脚本时 DUT 才会上电
-            await power.SetOutputAsync(true, ct).ConfigureAwait(false);
+            double? actual;
+            try
+            {
+                actual = await bench.SetVoltageAndReadBackAsync(ctx.StationIndex, volts, ct).ConfigureAwait(false);
+            }
+            catch (VoltageNotSettledException error)
+            {
+                result.Measurements.Add(Measurement.Number("Output voltage", error.Measured, "V",
+                    volts - error.Tolerance, volts + error.Tolerance));
+                result.Status = TestStatus.Fail;
+                result.Message = error.Message;
+                return;
+            }
             if (!ctx.Simulated && item.Params.GetString("src_sheet") is "BUB_Sleep_8V" or "BUB_Sleep_N")
                 await Task.Delay(500, ct).ConfigureAwait(false);
-            result.Measurements.Add(Measurement.Number("Voltage setpoint", volts, "V", null, null, true));
-            result.JudgeFromMeasurements();
+            if (actual.HasValue)
+            {
+                result.Measurements.Add(Measurement.Number("Output voltage", actual.Value, "V",
+                    volts - SharedBenchCoordinator.SettleToleranceV, volts + SharedBenchCoordinator.SettleToleranceV));
+                result.JudgeFromMeasurements();
+            }
+            else
+            {
+                result.Status = TestStatus.Warn;
+                result.Message = "Output commanded. Voltage readback is unavailable.";
+            }
             return;
         }
 
@@ -206,7 +221,7 @@ public sealed partial class ScriptLabViewExecutor : ITestExecutor
                     var relay = upperCmd[..^2];
                     var high = upperCmd[^1] == 'T';
                     var readback = dmc.OperateCanRelay(relay, high, ct);
-                    await Task.Delay(50, ct).ConfigureAwait(false);
+                    await Task.Delay(80, ct).ConfigureAwait(false);
                     result.Measurements.Add(Measurement.Text(command, readback ? "ON" : "OFF", null, true));
                     result.JudgeFromMeasurements($"CAN relay readback: {(readback ? "ON" : "OFF")}");
                     return;
@@ -229,28 +244,7 @@ public sealed partial class ScriptLabViewExecutor : ITestExecutor
                     result.JudgeFromMeasurements($"{dmcSig} {(active ? "ON" : "OFF")}");
                     return;
                 }
-                (string Name, bool High)[]? namedOps = upperCmd switch
-                {
-                    "BLP_ALARM-T" or "BLP-ALARM-T" => [("BLP_Alarm", true)],
-                    "BLP_ALARM-F" or "BLP-ALARM-F" => [("BLP_Alarm", false)],
-                    "WLP_ALARM-T" => [("WLP_Alarm", true)],
-                    "WLP_ALARM-F" => [("WLP_Alarm", false)],
-                    "DOIP_ACT_IN-T" => [("DOIP_ACT_IN", true)],
-                    "DOIP_ACT_IN-F" => [("DOIP_ACT_IN", false)],
-                    "ECALLKEY_IN-T" or "HORNRLYCTRSW-T" => [("ECALLKEY_IN", true)],
-                    "ECALLKEY_IN-F" or "HORNRLYCTRSW-F" => [("ECALLKEY_IN", false)],
-                    "EXTERN_TBOX_MUTE_IN-T" => [("ResSingle", true)],
-                    "EXTERN_TBOX_MUTE_IN-F" => [("ResSingle", false)],
-                    "A2B1-T" => [("0-A2B1_1-A2B2", false)],
-                    "A2B2-T" => [("0-A2B1_1-A2B2", true)],
-                    "BUTTON_BOX_IN1-T" => [("BUTTON_BOX_IN_510R", false), ("BUTTON_BOX_IN_6.92K", false)],
-                    "BUTTON_BOX_IN2-T" => [("BUTTON_BOX_IN_510R", true), ("BUTTON_BOX_IN_6.92K", false)],
-                    "BUTTON_BOX_IN3-T" => [("BUTTON_BOX_IN_510R", false), ("BUTTON_BOX_IN_6.92K", true)],
-                    "AI1-T" => [("IO1", false), ("IO2", false)],
-                    "AI2-T" => [("IO1", true), ("IO2", false)],
-                    "AI3-T" => [("IO1", true), ("IO2", true)],
-                    _ => null
-                };
+                var namedOps = ResolveDmcNamedAdoOps(upperCmd);
                 if (namedOps is not null)
                 {
                     var readback = dmc.OperateNamedRelays(namedOps, ct);
@@ -363,6 +357,29 @@ public sealed partial class ScriptLabViewExecutor : ITestExecutor
 
         throw new TestSetupException($"Unsupported LabVIEW step Type '{lvType}' (command '{command}')");
     }
+
+    internal static (string Name, bool High)[]? ResolveDmcNamedAdoOps(string command) => command.ToUpperInvariant() switch
+    {
+        "BLP_ALARM-T" or "BLP-ALARM-T" => [("BLP_Alarm", true)],
+        "BLP_ALARM-F" or "BLP-ALARM-F" => [("BLP_Alarm", false)],
+        "WLP_ALARM-T" => [("WLP_Alarm", true)],
+        "WLP_ALARM-F" => [("WLP_Alarm", false)],
+        "DOIP_ACT_IN-T" => [("DOIP_ACT_IN", true)],
+        "DOIP_ACT_IN-F" => [("DOIP_ACT_IN", false)],
+        "ECALLKEY_IN-T" or "HORNRLYCTRSW-T" => [("ECALLKEY_IN", true)],
+        "ECALLKEY_IN-F" or "HORNRLYCTRSW-F" => [("ECALLKEY_IN", false)],
+        "EXTERN_TBOX_MUTE_IN-T" => [("ResSingle", true)],
+        "EXTERN_TBOX_MUTE_IN-F" => [("ResSingle", false)],
+        "A2B1-T" => [("0-A2B1_1-A2B2", false)],
+        "A2B2-T" => [("0-A2B1_1-A2B2", true)],
+        "BUTTON_BOX_IN1-T" => [("BUTTON_BOX_IN_510R", false), ("BUTTON_BOX_IN_6.92K", false)],
+        "BUTTON_BOX_IN2-T" => [("BUTTON_BOX_IN_510R", true), ("BUTTON_BOX_IN_6.92K", false)],
+        "BUTTON_BOX_IN3-T" => [("BUTTON_BOX_IN_510R", true), ("BUTTON_BOX_IN_6.92K", true)],
+        "AI1-T" => [("IO1", false), ("IO2", false)],
+        "AI2-T" => [("IO1", true), ("IO2", false)],
+        "AI3-T" => [("IO1", true), ("IO2", true)],
+        _ => null
+    };
 
     internal static int ResolveStationSlotIndex(TestContext ctx)
     {

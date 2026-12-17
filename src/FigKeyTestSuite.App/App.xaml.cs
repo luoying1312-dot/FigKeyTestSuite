@@ -120,6 +120,9 @@ public partial class App : Application
 
         _automatedCli = exit || demo is not null || shot is not null || editor is not null ||
             manualShot is not null || docShots is not null || nimaxShot is not null;
+        // 正常启动且没有指定工程时，默认打开随软件打包的酷翼CCU工程（命令行演示 / 截图保持原样）
+        if (project is null && !_automatedCli && File.Exists(MainViewModel.DefaultProjectFile))
+            project = MainViewModel.DefaultProjectFile;
         if (demo is not null && FigKeyTestSuite.Core.AppPaths.DataDirOverride is null)
         {
             var simulationDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "FigKeyTestSuite-Simulation");
@@ -420,6 +423,65 @@ public partial class App : Application
             Width = 1080,
         };
         await SaveDocWindowAsync(window, relay, Path.Combine(directory, "09-display-relay.png"));
+
+        // RSU 机箱可视化控制：仿真机箱上接通几个点位后截图（选中主矩阵卡）
+        var chassisContext = vm.CreateRsuChassisContext();
+        // 截图不碰实机：台架配置启用了 RSU 时改用一个独立的仿真客户端（否则打开窗口会广播扫描真实机箱）
+        var demoRsu = new FigKeyTestSuite.Core.Comm.Rsu.LxiRsuClient(simulated: true);
+        var shotContext = new RsuChassisContext
+        {
+            Rsu = () => chassisContext.Rsu() is { Simulated: true } simRsu ? simRsu : demoRsu,
+            IsRunning = chassisContext.IsRunning,
+            IsAdmin = () => false,
+            // 截图只用仿真 CAN / LIN，不碰本机可能连着的 FKVCI 设备
+            IsSimulation = () => true,
+            Bench = chassisContext.Bench,
+            VciBindings = chassisContext.VciBindings,
+        };
+        var chassis = new UtsRsuChassisWindow(shotContext)
+        {
+            Owner = window,
+            ShowActivated = false,
+        };
+        try
+        {
+            chassis.Show();
+            await chassis.ExerciseDemoAsync();
+            // 渲染客户区（内容 Grid 带外边距，直接渲染 Content 会右移被裁）
+            async Task ShotAsync(string file) => await Dispatcher.InvokeAsync(() =>
+            {
+                if (VisualTreeHelper.GetChild(chassis, 0) is FrameworkElement clientArea)
+                    SaveScreenshot(clientArea, Path.Combine(directory, file));
+            }, DispatcherPriority.ApplicationIdle);
+            await ShotAsync("09-rsu-chassis.png");
+            chassis.SelectDemoCard("L2402-1");
+            await ShotAsync("09-rsu-chassis-load.png");
+            chassis.SelectDemoCard("DIO45-1");
+            await ShotAsync("09-rsu-chassis-dio.png");
+            chassis.SelectDemoCard("AI45-1");
+            await ShotAsync("09-rsu-chassis-ai.png");
+            chassis.SelectDemoVci();
+            await ShotAsync("09-rsu-chassis-canlin.png");
+
+            // 矩阵卡配置窗口
+            var matrixConfig = new UtsRsuMatrixConfigWindow(shotContext);
+            matrixConfig.ExerciseDemo();
+            await SaveDocWindowAsync(chassis, matrixConfig, Path.Combine(directory, "09-rsu-matrix-config.png"));
+
+        }
+        finally { chassis.Close(); }
+
+        // 中盛继电器 IO 窗口：仿真模块上吸合两路继电器后截图（不打开串口）
+        var zsContext = vm.CreateZhongshengIoContext();
+        var zsWindow = new UtsZhongshengIoWindow(new ZhongshengIoContext
+        {
+            Settings = zsContext.Settings,
+            IsRunning = zsContext.IsRunning,
+            IsAdmin = () => false,
+            IsSimulation = () => true,
+        });
+        zsWindow.ExerciseDemo();
+        await SaveDocWindowAsync(window, zsWindow, Path.Combine(directory, "09-zhongsheng-io.png"));
         await SaveDocWindowAsync(window, new UtsScreenDisplayWindow(),
             Path.Combine(directory, "09-screen-display.png"));
 
@@ -430,6 +492,10 @@ public partial class App : Application
             config.Show();
             config.ExerciseConfigDemo(4);
             await Dispatcher.InvokeAsync(() => SaveScreenshot(config, Path.Combine(directory, "06-config-instruments.png")),
+                DispatcherPriority.ApplicationIdle);
+            // 「工程与高级设置 → 高级参数」页（第 6 个页签的第 4 个子页）
+            config.ExerciseConfigDemo(5, 3);
+            await Dispatcher.InvokeAsync(() => SaveScreenshot(config, Path.Combine(directory, "06-config-tuning.png")),
                 DispatcherPriority.ApplicationIdle);
         }
         finally { config.Close(); }

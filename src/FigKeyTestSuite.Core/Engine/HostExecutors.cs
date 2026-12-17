@@ -5,7 +5,9 @@ using System.Text.Json;
 using System.Text.Json.Nodes;
 using FigKeyTestSuite.Core.Comm.Agent;
 using FigKeyTestSuite.Core.Comm.DoIp;
+using FigKeyTestSuite.Core.Comm.Fengke;
 using FigKeyTestSuite.Core.Models;
+using FigKeyTestSuite.Core.Simulation;
 
 namespace FigKeyTestSuite.Core.Engine;
 
@@ -451,12 +453,31 @@ public sealed class DvPowerOnExecutor : ITestExecutor
             ctx.Info(item.Id, $"Programmable power supply set to {voltage:0.0} V. Waiting for DoIP readiness ({timeoutSec} s timeout).");
             result.Measurements.Add(Measurement.Text("Power-On", $"{voltage:0.0} V", null, null));
         }
+        else if (ctx.Hub.SimEcu is { } unit && item.Params["simulated_manual_voltage"].TryGetNumber(out var simulatedVoltage))
+        {
+            unit.SupplyVoltage = simulatedVoltage;
+            unit.SetWakeLine(true);
+            unit.SetPower(true);
+            result.Measurements.Add(Measurement.Number("Simulated manual supply", simulatedVoltage, "V", null, null, false));
+        }
         else
         {
             ctx.Warn(item.Id, "The programmable supply is unconfigured. The DUT is assumed to be powered manually.");
             result.Measurements.Add(Measurement.Text("Power-On", "Manual (no programmable supply configured)", null, null));
         }
 
+        await WaitForDoIpAsync(result, ctx, timeoutSec, ct).ConfigureAwait(false);
+        if (ctx.IsStationItem && result.Status == TestStatus.Pass)
+        {
+            result.Status = TestStatus.Warn;
+            result.Message += ". Shared supply power-on was skipped for the single-station run.";
+        }
+    }
+
+    internal static async Task WaitForDoIpAsync(TestResult result, TestContext ctx, int timeoutSec, CancellationToken ct)
+    {
+        using var readiness = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        readiness.CancelAfter(TimeSpan.FromSeconds(timeoutSec));
         var sw = Stopwatch.StartNew();
         string lastError = "";
         var attempts = 0;
@@ -466,21 +487,20 @@ public sealed class DvPowerOnExecutor : ITestExecutor
             attempts++;
             try
             {
-                await ctx.Hub.ConnectEcuAsync(ctx.Profile, ctx.Project, ct).ConfigureAwait(false);
+                await ctx.Hub.ConnectEcuAsync(ctx.Profile, ctx.Project, readiness.Token).ConfigureAwait(false);
                 result.Raw.Add(new RawExchange { Channel = "DoIP", Request = "Routing Activation Request (0x0005)", Response = $"Activation succeeded on attempt {attempts}", ElapsedMs = sw.Elapsed.TotalMilliseconds });
                 result.Measurements.Add(Measurement.Number("DoIP Readiness Time", sw.Elapsed.TotalSeconds, "s", null, timeoutSec, true, "0.0"));
                 result.JudgeFromMeasurements($"DoIP ready after {sw.Elapsed.TotalSeconds:0.0} s");
-                if (ctx.IsStationItem)
-                {
-                    result.Status = TestStatus.Warn;
-                    result.Message += ". Shared supply power-on was skipped for the single-station run.";
-                }
                 return;
+            }
+            catch (OperationCanceledException) when (!ct.IsCancellationRequested && readiness.IsCancellationRequested)
+            {
+                break;
             }
             catch (Exception e) when (e is DoIpException or System.Net.Sockets.SocketException or IOException)
             {
                 lastError = e.Message;
-                await Task.Delay(500, ct).ConfigureAwait(false);
+                await Task.Delay(TimeSpan.FromMilliseconds(Math.Clamp(timeoutSec * 1000d - sw.Elapsed.TotalMilliseconds, 0, 500)), ct).ConfigureAwait(false);
             }
         }
         result.Measurements.Add(Measurement.Text("DoIP Ready", $"Timeout ({timeoutSec} s)", "Activation succeeded", false));
@@ -526,6 +546,65 @@ public sealed class DvCanSignalsExecutor : ITestExecutor
             }
         }
         result.JudgeFromMeasurements("CAN preconditions applied");
+    }
+}
+
+/// <summary>读取当前工位采集通道的端电压、平均电流和峰值，不改变电源设定。</summary>
+public sealed class DvSupplySnapshotExecutor : ITestExecutor
+{
+    public const string ExecutorKey = "dv.supply.snapshot";
+    public string Key => ExecutorKey;
+
+    public async Task ExecuteAsync(TestItemDefinition item, TestResult result, TestContext ctx, CancellationToken ct)
+    {
+        result.Section = "current";
+        result.Measurements.Add(Measurement.Number("Nominal test voltage", 12, "V", null, null, false));
+        if (ctx.Hub.SimEcu is { } simulated)
+        {
+            var source = new SimulatedBench(simulated);
+            var current = await source.MeasureCurrentmAAsync(ct).ConfigureAwait(false);
+            result.Measurements.Add(Measurement.Number("Simulated terminal voltage", simulated.Powered ? simulated.SupplyVoltage : 0,
+                "V", null, null, false));
+            result.Measurements.Add(Measurement.Number("Simulated current", current, "mA", null, null, false));
+            result.JudgeFromMeasurements("Recorded simulated readings");
+            return;
+        }
+
+        var shared = ctx.Hub.SharedBench;
+        if ((shared?.CurrentMeter ?? ctx.Hub.CurrentMeter) is not FkCurrentCollector collector)
+        {
+            result.Status = TestStatus.Skipped;
+            result.Message = "Per-DUT FK collector is not configured. Record terminal voltage and current with an external meter.";
+            return;
+        }
+
+        var binding = ctx.Hub.Bench?.Station(ctx.StationIndex)?.CollectorChannel is int bc && bc > 0
+            ? bc
+            : ctx.Project.Uts.GetStationBinding(ctx.StationIndex)?.CollectorChannel ?? 0;
+        var firstChannel = shared?.FirstStationChannel ?? collector.DutChannel;
+        var channel = shared is null ? collector.DutChannel :
+            binding > 0 && (binding != ctx.StationIndex + 1 || firstChannel == 0)
+                ? binding - 1 : firstChannel + ctx.StationIndex;
+        if (channel < 0 || channel >= collector.ChannelCount)
+            throw new TestSetupException($"FK collector input {channel + 1} is outside the configured input range.");
+
+        var snapshot = await collector.ReadSnapshotAsync(ct).ConfigureAwait(false);
+        result.Measurements.Add(Measurement.Text("Collector input", (channel + 1).ToString()));
+        result.Measurements.Add(Measurement.Text("Collector window", $"{collector.WindowMs} ms"));
+        AddReading("DUT terminal voltage", snapshot.VoltagesV[channel], "V");
+        AddReading("Mean current", snapshot.CurrentsmA[channel], "mA");
+        AddReading("Peak sample current", snapshot.PeakCurrentsmA[channel], "mA");
+        result.JudgeFromMeasurements("Recorded DUT terminal voltage and current without applying acceptance limits");
+        if (result.Status == TestStatus.Pass && !double.IsFinite(snapshot.VoltagesV[channel]))
+        {
+            result.Status = TestStatus.Warn;
+            result.Message = "Current recorded. This collector did not provide terminal voltage; use an external meter.";
+        }
+
+        void AddReading(string name, double value, string unit) =>
+            result.Measurements.Add(double.IsFinite(value)
+                ? Measurement.Number(name, value, unit, null, null, false, "0.000")
+                : Measurement.Text(name, "Unavailable", "Record only", unit == "mA" ? false : null));
     }
 }
 
@@ -815,7 +894,9 @@ public sealed class ExecutorRegistry
         r.Register(new DoIpActivationExecutor());
         r.Register(new PowerLossExecutor());
         r.Register(new DvPowerOnExecutor());
+        r.Register(new DvPowerLifecycleExecutor());
         r.Register(new DvCanSignalsExecutor());
+        r.Register(new DvSupplySnapshotExecutor());
         r.Register(new InstrumentCurrentExecutor());
         r.Register(new UdsSessionExecutor());
         r.Register(new UdsUnlockExecutor());

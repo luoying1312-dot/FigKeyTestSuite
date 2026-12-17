@@ -388,7 +388,8 @@ public static partial class ExcelScriptLoader
         var namedUds = LabViewNamedUdsRegex().Match(type);
         if (namedUds.Success)
         {
-            if (!command.StartsWith("DCAN(U):", StringComparison.OrdinalIgnoreCase))
+            if (!command.StartsWith("DCAN(U):", StringComparison.OrdinalIgnoreCase) &&
+                !tables.Dict.ContainsKey(command))
                 return (null, (StepNeed.TypeSemantics, $"No supported diagnostic route is identified by '{command}'."));
             var judge = namedUds.Groups[1].Success ? char.ToUpperInvariant(namedUds.Groups[1].Value[0]) : '\0';
             return BuildLabViewUdsItem(step, where, BenchConfig.LegacyDcanNode, "", judge, tables, bench);
@@ -503,12 +504,13 @@ public static partial class ExcelScriptLoader
     private static ScriptStep NormalizeLabViewWaitStep(ScriptStep step)
     {
         var text = step.Type.StartsWith("Wait_", StringComparison.OrdinalIgnoreCase) ? step.Type : step.Command.Trim();
-        var match = Regex.Match(text, @"^(?:Wait|Delay)[_:]\s*(?<duration>[+-]?\d+(?:\.\d+)?)\s*(?<unit>ms|sec|s)?$",
+        // Type=Wait 时 Step Name 可以是 Wait_500 / Delay:500，也可以只写数字 500（如 8678 LOOP 脚本 RF_TX_FAST 第 30 行）
+        var match = Regex.Match(text, @"^(?:(?:Wait|Delay)[_:]\s*)?(?<duration>[+-]?\d+(?:\.\d+)?)\s*(?<unit>ms|sec|s)?$",
             RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
         if (!match.Success)
             return step;
 
-        // Legacy LabVIEW's named waits are in milliseconds unless the step supplies a unit.
+        // Legacy LabVIEW's waits are in milliseconds unless the step supplies a unit, including a bare number.
         var duration = double.Parse(match.Groups["duration"].Value, CultureInfo.InvariantCulture);
         var unit = match.Groups["unit"].Value;
         var seconds = unit.Length == 0 || unit.Equals("ms", StringComparison.OrdinalIgnoreCase) ? duration / 1000.0 : duration;
@@ -990,7 +992,13 @@ public static partial class ExcelScriptLoader
             p["ai_judges"] = aiArray;
         }
 
-        var hwTimeoutMs = Math.Max(15000, Math.Max(1, hwRetryCount) * (hwRetryDelayMs + 5000) + 10000);
+        var minHwTimeoutMs = type.Equals("LvdsStartComp", StringComparison.OrdinalIgnoreCase) ||
+            type.Equals("LvdsConnect", StringComparison.OrdinalIgnoreCase) ||
+            type.Equals("LvdsResult", StringComparison.OrdinalIgnoreCase) ||
+            type.Equals("LvdsGet", StringComparison.OrdinalIgnoreCase)
+            ? 45000
+            : 15000;
+        var hwTimeoutMs = Math.Max(minHwTimeoutMs, Math.Max(1, hwRetryCount) * (hwRetryDelayMs + 5000) + 10000);
         return new TestItemDefinition
         {
             Name = command.Length > 0 ? command : type,

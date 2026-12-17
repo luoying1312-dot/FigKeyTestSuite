@@ -587,8 +587,9 @@ public sealed class FigKeyLog : IDisposable
         }
     }
 
+    /// <param name="seqNo">Seq. No. 列的值；为 null 时写轮次。IO 切换模式下按阶段计次（第几遍 / 第几次静态电流测量）。</param>
     public void WriteStepResult(DateTime time, EnvironmentReading env, CycleStation station, int round,
-        string function, TestItemDefinition item, TestResult result)
+        string function, TestItemDefinition item, TestResult result, int? seqNo = null)
     {
         try { _stepSummary.Record(station.Index, station.Module, SlotDut(station), round, time, function, item, result); }
         catch (Exception e) when (e is not OutOfMemoryException) { BusLogWriteFailures++; }
@@ -616,7 +617,7 @@ public sealed class FigKeyLog : IDisposable
                     "1", "1", "bool", ResultText(result.Status))];
             }
         }
-        WriteRows(time, env, station, round, function, rows);
+        WriteRows(time, env, station, seqNo ?? round, function, rows);
 
         static bool IsLinCheck(string type) =>
             type.Length == 4 && type.StartsWith("LIN", StringComparison.OrdinalIgnoreCase) && type[3] is >= '1' and <= '4';
@@ -734,6 +735,11 @@ public sealed class FigKeyLog : IDisposable
         return copied;
     }
 
+    private static readonly char[] HexChars = "0123456789ABCDEF".ToCharArray();
+    private char[] _canLineBuf = new char[512];
+    private int _lastCanDateKey = -1;
+    private string _lastCanDateTag = "";
+
     /// <summary>写入一条脚本 CAN 帧到 <c>CANLOG\Module{N}-CAN{ch}-{yyMMdd}.txt</c>；跨天或超 256MB 自动滚动分卷。</summary>
     public void WriteCanFrame(CycleStation station, int channel, bool isTx, CanFrame frame, DateTime? timestamp = null)
         => WriteCanFrame(station, channel, isTx, frame, timestamp, periodMs: null);
@@ -742,14 +748,16 @@ public sealed class FigKeyLog : IDisposable
     {
         if (!_enableCanLog) return;
         var time = timestamp ?? DateTime.Now;
-        var dateTag = time.ToString("yyMMdd", CultureInfo.InvariantCulture);
-        var bytesText = string.Join("\t", frame.Data.Select(b => b.ToString("X2", CultureInfo.InvariantCulture)));
-        var dir = isTx ? "TX" : "RX";
-        var suffix = periodMs is int ms ? FormattableString.Invariant($"_CYC_{ms}ms") : "";
-        var line = $"{time.ToString("yyyy-MM-dd HH':'mm':'ss.fff", CultureInfo.InvariantCulture)}   {dir}: 0x{frame.Id:X}:{bytesText}{suffix}";
+        var dateKey = (time.Year % 100) * 10000 + time.Month * 100 + time.Day;
         lock (_canSync)
         {
             if (_disposed) return;
+            if (dateKey != _lastCanDateKey)
+            {
+                _lastCanDateKey = dateKey;
+                _lastCanDateTag = dateKey.ToString("D6", CultureInfo.InvariantCulture);
+            }
+            var dateTag = _lastCanDateTag;
             var key = (station.Index, channel);
             StreamWriter? openedWriter = null;
             try
@@ -775,8 +783,14 @@ public sealed class FigKeyLog : IDisposable
                     openedWriter = writer;
                     entry = (writer, dateTag, part, bytes);
                 }
-                entry.Writer.WriteLine(line);
-                entry.Bytes += line.Length + 2; // CAN 日志内容只含 ASCII。
+                var len = FormatCanLogLine(_canLineBuf, time, isTx, frame, periodMs);
+                if (len < 0)
+                {
+                    _canLineBuf = new char[Math.Max(_canLineBuf.Length * 2, frame.Data.Length * 3 + 96)];
+                    len = FormatCanLogLine(_canLineBuf, time, isTx, frame, periodMs);
+                }
+                entry.Writer.Write(_canLineBuf, 0, len);
+                entry.Bytes += len;
                 _canLogs[key] = entry;
             }
             catch (Exception error) when (error is IOException or UnauthorizedAccessException)
@@ -792,6 +806,83 @@ public sealed class FigKeyLog : IDisposable
                 }
             }
         }
+    }
+
+    /// <summary>零分配格式化 CAN 日志行（格式与原 string.Join 版本完全一致，末尾含 CRLF）。</summary>
+    internal static int FormatCanLogLine(char[] buf, DateTime time, bool isTx, CanFrame frame, int? periodMs)
+    {
+        var data = frame.Data;
+        var needed = 64 + data.Length * 3;
+        if (buf.Length < needed) return -1;
+        var pos = 0;
+
+        static void Write2(char[] b, ref int i, int v)
+        {
+            b[i++] = (char)('0' + (v / 10) % 10);
+            b[i++] = (char)('0' + v % 10);
+        }
+        static void Write3(char[] b, ref int i, int v)
+        {
+            b[i++] = (char)('0' + (v / 100) % 10);
+            b[i++] = (char)('0' + (v / 10) % 10);
+            b[i++] = (char)('0' + v % 10);
+        }
+        static void Write4(char[] b, ref int i, int v)
+        {
+            b[i++] = (char)('0' + (v / 1000) % 10);
+            b[i++] = (char)('0' + (v / 100) % 10);
+            b[i++] = (char)('0' + (v / 10) % 10);
+            b[i++] = (char)('0' + v % 10);
+        }
+
+        Write4(buf, ref pos, time.Year);
+        buf[pos++] = '-';
+        Write2(buf, ref pos, time.Month);
+        buf[pos++] = '-';
+        Write2(buf, ref pos, time.Day);
+        buf[pos++] = ' ';
+        Write2(buf, ref pos, time.Hour);
+        buf[pos++] = ':';
+        Write2(buf, ref pos, time.Minute);
+        buf[pos++] = ':';
+        Write2(buf, ref pos, time.Second);
+        buf[pos++] = '.';
+        Write3(buf, ref pos, time.Millisecond);
+
+        buf[pos++] = ' ';
+        buf[pos++] = ' ';
+        buf[pos++] = ' ';
+        buf[pos++] = isTx ? 'T' : 'R';
+        buf[pos++] = 'X';
+        buf[pos++] = ':';
+        buf[pos++] = ' ';
+        buf[pos++] = '0';
+        buf[pos++] = 'x';
+        frame.Id.TryFormat(buf.AsSpan(pos), out var idChars, "X", CultureInfo.InvariantCulture);
+        pos += idChars;
+        buf[pos++] = ':';
+
+        for (var i = 0; i < data.Length; i++)
+        {
+            if (i > 0) buf[pos++] = '\t';
+            var b = data[i];
+            buf[pos++] = HexChars[b >> 4];
+            buf[pos++] = HexChars[b & 0xF];
+        }
+
+        if (periodMs is int ms)
+        {
+            "_CYC_".AsSpan().CopyTo(buf.AsSpan(pos));
+            pos += 5;
+            ms.TryFormat(buf.AsSpan(pos), out var msChars, provider: CultureInfo.InvariantCulture);
+            pos += msChars;
+            buf[pos++] = 'm';
+            buf[pos++] = 's';
+        }
+
+        buf[pos++] = '\r';
+        buf[pos++] = '\n';
+        return pos;
     }
 
     /// <summary>写入一条 UDS 交互到 <c>CANUDSIDC_LOG\device{dev}_channel{idx}_IDC_LOGModule{N}_{yyyyMMdd_HHmmss}_1.log</c>（LF 换行，超 256MB 自动分卷）。</summary>

@@ -128,12 +128,31 @@ internal sealed record Cmw100Step(string Kind, string Label, string Command, int
             var fields = response.Split(',', StringSplitOptions.TrimEntries);
             if (!int.TryParse(fields[0], NumberStyles.Integer, CultureInfo.InvariantCulture, out var reliability))
                 throw new IOException($"CMW100 returned an invalid measurement reliability value '{fields[0]}'.");
+
+            // WLAN 80 MHz (11ac VHTofdm) 切频/切带宽后首次抓帧可能返回可靠性码 71/8 或偏低读数；
+            // 仅对 WLAN MEValuation 异常或首次超限时执行一次 ABORt + INITiate 重捕获，正常项零额外开销。
+            if (ShouldRetryWlanMeasurement(Command, reliability, fields))
+            {
+                var abortCmd = "ABORt:WLAN:MEAS1:MEValuation";
+                var initCmd = "INITiate:WLAN:MEAS1:MEValuation";
+                var stateCmd = "FETCh:WLAN:MEAS1:MEValuation:STATe?";
+                AddExchange(result, abortCmd, await instrument.WriteCheckedAsync(abortCmd, ct).ConfigureAwait(false), clock);
+                await Task.Delay(250, ct).ConfigureAwait(false);
+                AddExchange(result, initCmd, await instrument.WriteCheckedAsync(initCmd, ct).ConfigureAwait(false), clock);
+                await WaitForReadyAsync(instrument, stateCmd, result, clock, ct).ConfigureAwait(false);
+                response = await instrument.QueryAsync(Command, ct).ConfigureAwait(false);
+                AddExchange(result, Command, response, clock);
+                fields = response.Split(',', StringSplitOptions.TrimEntries);
+                if (!int.TryParse(fields[0], NumberStyles.Integer, CultureInfo.InvariantCulture, out reliability))
+                    throw new IOException($"CMW100 returned an invalid measurement reliability value '{fields[0]}'.");
+            }
+
             if (reliability != 0 && reliability != 8)
             {
-                // 仪器已正常应答，只是本次测量不可信。过载 / 欠载 / 触发超时说明产品发射信号有问题（没发、太弱、太强），
+                // 仪器已正常应答，只是本次测量不可信。过载 / 欠载 / 触发超时 / 带宽不匹配说明产品发射信号或同步异常，
                 // 判为测试项 FAIL 并写明原因；其余代码属于仪器或配置问题，仍按仪器错误处理。
                 var reason = ReliabilityText(reliability);
-                if (reliability is 3 or 4 or 6)
+                if (reliability is 3 or 4 or 6 or 71)
                 {
                     result.Measurements.Add(Measurement.Text(Label,
                         $"No valid RF measurement: CMW reliability {reliability} = {reason}", "Reliability 0 (OK)", false));
@@ -142,6 +161,7 @@ internal sealed record Cmw100Step(string Kind, string Label, string Command, int
                     {
                         6 => "no RF burst was detected - check that the DUT is transmitting, the RF path / antenna switch and the trigger level.",
                         4 => "the RF signal is too weak - check the DUT output, RF path loss and expected power setting.",
+                        71 => "the captured signal bandwidth/format did not match CMW100 settings - check WLAN standard/bandwidth configuration and DUT TX settling.",
                         _ => "the RF signal is too strong - check the expected power setting and attenuation.",
                     };
                     return;
@@ -154,6 +174,46 @@ internal sealed record Cmw100Step(string Kind, string Label, string Command, int
             result.Measurements.Add(Measurement.Number(Label, value, Unit, Min, Max));
         }
         result.JudgeFromMeasurements();
+    }
+
+    internal bool ShouldRetryWlanMeasurement(string command, int reliability, string[] fields)
+    {
+        if (!command.StartsWith("FETCh:WLAN:MEAS1:MEValuation:", StringComparison.OrdinalIgnoreCase))
+            return false;
+        if (reliability is 8 or 71)
+            return true;
+        if (reliability == 0 && (Min is not null || Max is not null) &&
+            Field < fields.Length &&
+            double.TryParse(fields[Field], NumberStyles.Float, CultureInfo.InvariantCulture, out var value) &&
+            double.IsFinite(value) && Math.Abs(value) < 9.9e37)
+        {
+            if ((Min is { } lo && value < lo) || (Max is { } hi && value > hi))
+                return true;
+        }
+        return false;
+    }
+
+    private static async Task WaitForReadyAsync(Cmw100Session instrument, string stateCommand, TestResult result, Stopwatch clock, CancellationToken ct)
+    {
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        deadline.CancelAfter(TimeSpan.FromSeconds(12));
+        try
+        {
+            while (true)
+            {
+                var response = await instrument.QueryAsync(stateCommand, deadline.Token).ConfigureAwait(false);
+                AddExchange(result, stateCommand, response, clock);
+                var state = response.Split(',', 2, StringSplitOptions.TrimEntries)[0].Trim('"', '\'');
+                if (state.Equals("RDY", StringComparison.OrdinalIgnoreCase)) break;
+                if (!state.Equals("RUN", StringComparison.OrdinalIgnoreCase))
+                    throw new IOException($"CMW100 did not have a running or ready measurement. State: '{response}'.");
+                await Task.Delay(100, deadline.Token).ConfigureAwait(false);
+            }
+        }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+        {
+            throw new TimeoutException("CMW100 did not reach RDY within 12 seconds.");
+        }
     }
 
     internal bool ShouldEnableWifiGenerator(TestItemDefinition item) =>
@@ -177,6 +237,7 @@ internal sealed record Cmw100Step(string Kind, string Label, string Command, int
         2 => "Capture Buffer Overflow",
         3 => "Overdriven",
         4 => "Underdriven",
+        5 => "Measurement Error",
         6 => "Trigger Timeout",
         7 => "Acquisition Error",
         8 => "Sync Error",
@@ -198,6 +259,9 @@ internal sealed record Cmw100Step(string Kind, string Label, string Command, int
         52 => "Connection Error",
         53 => "Configuration Error",
         54 => "Filesystem Error",
+        70 => "Wrong Standard",
+        71 => "Signal Bandwidth Mismatch",
+        72 => "Wrong Modulation",
         101 => "Firmware Error",
         _ => "unknown reliability code",
     };

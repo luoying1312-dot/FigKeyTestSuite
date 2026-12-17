@@ -14,6 +14,19 @@ public partial class MainViewModel
     private DispatcherTimer? _batchProgressTimer;
     private Stopwatch? _batchClock;
     private DateTime? _batchStartTime;
+    private DateTime _screenDisplaySince = TruncateToSeconds(DateTime.Now);
+
+    /// <summary>屏幕采集显示窗口只展示该时刻及之后生成的图片，避免把历史残留图或上一轮图像当成本次画面。</summary>
+    public DateTime ScreenDisplaySince => _screenDisplaySince;
+
+    /// <summary>当前工程中指定工位是否启用（未启用的工位在屏幕采集窗口不显示图像）。</summary>
+    public bool IsStationEnabledForScreenDisplay(int stationIndex) =>
+        IsDv
+            ? stationIndex >= 0 && stationIndex < Stations.Count && Stations[stationIndex].Enabled
+            : stationIndex == 0;
+
+    private static DateTime TruncateToSeconds(DateTime t) =>
+        new(t.Year, t.Month, t.Day, t.Hour, t.Minute, t.Second, t.Kind);
     private TimeSpan _batchDurationLimit;
     private int _batchRoundLimit;
     private int _batchRound;
@@ -31,8 +44,13 @@ public partial class MainViewModel
     [ObservableProperty] private string _estimatedEndText = "—";
     [ObservableProperty] private string _stepTotalTimeText = "00:00:00";
     [ObservableProperty] private string _stepRemainingTimeText = "00:00:00";
-    [ObservableProperty] private string _currentStepTotalTimeText = "0Hour:0Minute";
-    [ObservableProperty] private string _currentStepRemainingTimeText = "0Hour:0Minute";
+    [ObservableProperty, NotifyPropertyChangedFor(nameof(ProgressCaption), nameof(TimerCaption), nameof(CounterCaption))]
+    private bool _showingPowerProgress;
+    public string ProgressCaption => Loc.T(ShowingPowerProgress ? "Main.Telemetry.BatchProgress" : "Main.Telemetry.ElapsedTime");
+    public string TimerCaption => Loc.T(ShowingPowerProgress ? "Main.Telemetry.StepTotalTime" : "Main.Telemetry.Elapsed");
+    public string CounterCaption => Loc.T(ShowingPowerProgress ? "Main.Telemetry.StepRemaining" : "Main.Cycle.CurrentRound");
+    [ObservableProperty] private string _currentStepTotalTimeText = "—";
+    [ObservableProperty] private string _currentStepRemainingTimeText = "—";
     [ObservableProperty] private string _liveVoltText = "—";
     [ObservableProperty] private string _liveCurrText = "—";
     [ObservableProperty] private string _liveTempText = "—";
@@ -55,7 +73,7 @@ public partial class MainViewModel
     private int _telemetryPollInFlight;
     private long _lastTelemetryPollTick;
 
-    private void ResetLiveTelemetry()
+    private void ResetLiveTelemetry(bool pollSensors = true)
     {
         _latestBusVolt = null;
         _latestTempC = null;
@@ -67,8 +85,9 @@ public partial class MainViewModel
         _latestCoolingTempC = null;
         _latestCoolingFlow = null;
         _lastTelemetryPollTick = 0;
-        CurrentStepTotalTimeText = "0Hour:0Minute";
-        CurrentStepRemainingTimeText = "0Hour:0Minute";
+        ShowingPowerProgress = false;
+        CurrentStepTotalTimeText = "—";
+        CurrentStepRemainingTimeText = "—";
         LiveVoltText = "—";
         LiveCurrText = "—";
         LiveMaxTempText = "—";
@@ -77,7 +96,7 @@ public partial class MainViewModel
         LiveCoolingFlowText = "NaN";
         if (_latestChamberTempC is null) LiveChamberTempText = "—";
         if (_latestCabinetTempC is null) LiveTempText = "—";
-        _ = PollTempSensorsAsync();
+        if (pollSensors) _ = PollTempSensorsAsync();
     }
 
     private void PrimeSimulationTelemetry()
@@ -105,6 +124,7 @@ public partial class MainViewModel
     {
         _batchClock = clock;
         _batchStartTime = DateTime.Now;
+        _screenDisplaySince = TruncateToSeconds(_batchStartTime.Value);
         _batchRoundLimit = rounds;
         _batchDurationLimit = duration;
         _batchSteps = steps;
@@ -147,15 +167,13 @@ public partial class MainViewModel
         BatchPercent = CalculatePercent(done, total);
         BatchPercentText = $"{BatchPercent:0.0} %";
         BatchProgressText = Loc.F("Progress.BatchStep", timeText, roundText, done, total);
+        CurrentStepTotalTimeText = FormatHourMin(elapsed);
+        CurrentStepRemainingTimeText = _batchRoundLimit > 0 ? $"{_batchRound} / {_batchRoundLimit}" : $"{_batchRound}";
         // “当前步骤”显示右侧“当前测试 Module”这一路的步数（如 78 / 916），
         // 不再把 6 个 Module 的步数相加（原来显示 468 / 5496，和脚本步数对不上）。
-        var counterStation = _batchIsDv
-            ? _runStations.FirstOrDefault(s => s.DisplayName == ActiveRunningModule)
-              ?? (SelectedStation is { } selected && _runStations.Contains(selected) ? selected : _runStations.FirstOrDefault())
-            : null;
-        CurrentStepCounterText = counterStation is not null
-            ? $"{counterStation.Done} / {counterStation.Total}"
-            : $"{done} / {total}";
+        CurrentStepCounterText = !_batchIsDv ? $"{done} / {total}"
+            : SelectedStation is { } selected && _runStations.Contains(selected)
+                ? $"{selected.Done} / {selected.Total}" : "—";
         StepTotalTimeText = hasTimeLimit ? FormatHourMin(_batchDurationLimit) : FormatHourMin(elapsed);
         if (hasTimeLimit)
         {
@@ -333,27 +351,62 @@ public partial class MainViewModel
     }
 
     private DispatcherTimer? _ethStatusTimer;
-    private int _ethPollInFlight;
+    private Task _ethPollTask = Task.CompletedTask;
+    private int _ethPollPaused;
 
     internal void StartEthStatusPolling()
     {
         if (_ethStatusTimer is not null) return;
-        _ethStatusTimer = new DispatcherTimer(TimeSpan.FromSeconds(4), DispatcherPriority.Background, (_, _) => _ = PollStationEthernetStatusAsync(), _ui);
-        _ethStatusTimer.Start();
+        _ethStatusTimer = new DispatcherTimer(EthProbeInterval(), DispatcherPriority.Background, (_, _) => OnEthStatusTick(), _ui);
+        if (Volatile.Read(ref _ethPollPaused) == 0)
+        {
+            _ethStatusTimer.Start();
+            _ = PollStationEthernetStatusAsync();
+        }
+    }
+
+    private TimeSpan EthProbeInterval() => TimeSpan.FromSeconds((Project.Uts.Tuning ?? new RuntimeTuning()).EthProbeIntervalSec);
+
+    /// <summary>每次触发时按「高级参数」的探测间隔更新定时器，改了间隔不用重启软件。</summary>
+    private void OnEthStatusTick()
+    {
+        var interval = EthProbeInterval();
+        if (_ethStatusTimer is not null && _ethStatusTimer.Interval != interval) _ethStatusTimer.Interval = interval;
         _ = PollStationEthernetStatusAsync();
     }
 
     internal void StopEthStatusPolling()
     {
+        Volatile.Write(ref _ethPollPaused, 1);
         _ethStatusTimer?.Stop();
         _ethStatusTimer = null;
     }
 
+    /// <summary>
+    /// 测试运行期间暂停后台 4s 以太网探活（尤其是独立的 NwSwitchProbe 进程对交换机端口执行 ping/StopAndClear），
+    /// 彻底避免探活抢占交换机或向正在打流的 iperf3 客户端发中断信号；测试结束后自动恢复待机状态刷新。
+    /// </summary>
+    internal void SetEthStatusPollingPaused(bool paused)
+    {
+        Volatile.Write(ref _ethPollPaused, paused ? 1 : 0);
+        if (paused)
+        {
+            _ethStatusTimer?.Stop();
+            return;
+        }
+        if (_ethStatusTimer is not null && !IsShuttingDown)
+        {
+            _ethStatusTimer.Start();
+            _ = PollStationEthernetStatusAsync();
+        }
+    }
+
     private (string T1P5Ip, string T1P6Ip, string TxIp) ResolveScriptEthernetTargets()
     {
-        var t1P5 = "172.20.20.44";
-        var t1P6 = "172.20.20.45";
-        var tx = "172.20.20.33";
+        var tuning = Project.Uts.Tuning ?? new RuntimeTuning();   // 「高级参数」：脚本没写地址时的默认目标
+        var t1P5 = tuning.T1P5TargetIp;
+        var t1P6 = tuning.T1P6TargetIp;
+        var tx = tuning.DutIp;
         if (_script is null) return (t1P5, t1P6, tx);
         foreach (var item in _script.Items)
         {
@@ -377,13 +430,24 @@ public partial class MainViewModel
         return (t1P5, t1P6, tx);
     }
 
-    internal async Task PollStationEthernetStatusAsync()
+    // 定时器与测试入口都由 UI 线程调用，重复的 Tick 不能覆盖尚未结束的探测任务。
+    internal Task PollStationEthernetStatusAsync()
     {
-        if (IsShuttingDown || !IsDv || Stations.Count == 0) return;
-        if (Interlocked.CompareExchange(ref _ethPollInFlight, 1, 0) != 0) return;
+        if (!_ethPollTask.IsCompleted || IsShuttingDown || !IsDv || Stations.Count == 0 || Volatile.Read(ref _ethPollPaused) != 0)
+            return _ethPollTask;
+        return _ethPollTask = PollStationEthernetCoreAsync();
+    }
+
+    private async Task PollStationEthernetCoreAsync()
+    {
         try
         {
             var simulated = Project.UseSimulation;
+            var txIpEndP7 = Project.Uts.TxIpEndP7.ToArray();
+            var txIpEndP8 = Project.Uts.TxIpEndP8.ToArray();
+            var probeTuning = Project.Uts.Tuning ?? new RuntimeTuning();
+            var probeTimeoutMs = probeTuning.EthProbeTimeoutMs;
+            var pingTimeoutMs = probeTuning.EthPingTimeoutMs;
             var (t1P5Ip, t1P6Ip, defaultTxIp) = ResolveScriptEthernetTargets();
             var snapshot = Stations.Select(s =>
             {
@@ -394,14 +458,15 @@ public partial class MainViewModel
                     ? s.EcuIp.Trim()
                     : defaultTxIp;
                 return (Station: s, Index: s.Index, Enabled: s.Enabled, EcuConnected: s.EcuConnected,
-                    PrevT1P5: s.EthT1P5Online, PrevT1P6: s.EthT1P6Online, Ep1: ep1, Ep2: ep2, TxIp: txIp);
+                    Ep1: ep1, Ep2: ep2, TxIp: txIp);
             }).ToArray();
 
-            var results = new (StationViewModel Station, bool T1P5, bool T1P6, bool Tx, string L1, string L2, string Ltx)[snapshot.Length];
+            var results = new (StationViewModel Station, bool? T1P5, bool? T1P6, bool? Tx, string L1, string L2, string Ltx)[snapshot.Length];
             await Task.Run(async () =>
             {
                 for (var i = 0; i < snapshot.Length; i++)
                 {
+                    if (Volatile.Read(ref _ethPollPaused) != 0 || IsShuttingDown) return;
                     var item = snapshot[i];
                     var l1 = $"{item.Ep1} → {t1P5Ip}";
                     var l2 = $"{item.Ep2} → {t1P6Ip}";
@@ -422,40 +487,45 @@ public partial class MainViewModel
                         results[i] = (item.Station, false, false, false, l1, l2, ltx);
                         continue;
                     }
-                    using var cts = new CancellationTokenSource(1200);
-                    bool txOk = false;
-                    try { txOk = await ScriptLabViewExecutor.ProbeStationTxOnlineAsync(item.TxIp, item.Index, 250, cts.Token).ConfigureAwait(false); }
+                    if (ScriptLabViewExecutor.IsAnyTsnJobActive())
+                    {
+                        // 任意工位正在执行 TSNS/iperf3 后台打流期间，禁止发送任何交换机/DUT 探活包，
+                        // 保留当前在线灯状态（并由 TSNS/TSNR/EthP7 步骤结果实时被动刷新）。
+                        results[i] = (item.Station, null, null, null, l1, l2, ltx);
+                        continue;
+                    }
+                    using var cts = new CancellationTokenSource(probeTimeoutMs);
+                    bool? txOk = false;
+                    try { txOk = await ScriptLabViewExecutor.ProbeStationTxOnlineAsync(item.TxIp, item.Index, pingTimeoutMs, cts.Token, txIpEndP7, txIpEndP8, probeTuning).ConfigureAwait(false); }
                     catch { txOk = false; }
 
-                    bool t1P5Ok = ScriptLabViewExecutor.IsTsnJobActive(item.Index, 1)
-                        ? item.PrevT1P5
-                        : ScriptLabViewExecutor.ProbeStationSwitchT1Online(item.Ep1, t1P5Ip);
-                    bool t1P6Ok = ScriptLabViewExecutor.IsTsnJobActive(item.Index, 2)
-                        ? item.PrevT1P6
-                        : ScriptLabViewExecutor.ProbeStationSwitchT1Online(item.Ep2, t1P6Ip);
+                    if (Volatile.Read(ref _ethPollPaused) != 0 || IsShuttingDown) return;
+                    bool? t1P5Ok = ScriptLabViewExecutor.TryProbeStationSwitchT1Online(item.Ep1, t1P5Ip);
+
+                    if (Volatile.Read(ref _ethPollPaused) != 0 || IsShuttingDown) return;
+                    bool? t1P6Ok = ScriptLabViewExecutor.TryProbeStationSwitchT1Online(item.Ep2, t1P6Ip);
 
                     results[i] = (item.Station, t1P5Ok, t1P6Ok, txOk, l1, l2, ltx);
                 }
             }).ConfigureAwait(false);
 
+            if (Volatile.Read(ref _ethPollPaused) != 0 || IsShuttingDown) return;
+
             await _ui.InvokeAsync(() =>
             {
                 foreach (var r in results)
                 {
+                    if (r.Station is null) continue;
                     r.Station.EthT1P5Endpoint = r.L1;
                     r.Station.EthT1P6Endpoint = r.L2;
                     r.Station.EthTxEndpoint = r.Ltx;
-                    r.Station.EthT1P5Online = r.T1P5;
-                    r.Station.EthT1P6Online = r.T1P6;
-                    r.Station.EthTxOnline = r.Tx;
+                    if (r.T1P5 is bool p5) r.Station.EthT1P5Online = p5;
+                    if (r.T1P6 is bool p6) r.Station.EthT1P6Online = p6;
+                    if (r.Tx is bool tx) r.Station.EthTxOnline = tx;
                 }
             }, DispatcherPriority.Background);
         }
         catch { /* 后台探测异常不影响主流程 */ }
-        finally
-        {
-            Volatile.Write(ref _ethPollInFlight, 0);
-        }
     }
 
     private void EndBatchProgress(bool completed)
@@ -473,12 +543,11 @@ public partial class MainViewModel
         return $"{(long)d.TotalHours:00}:{d.Minutes:00}:{d.Seconds:00}";
     }
 
-    /// <summary>将当前供电阶段时长格式化为无补零的 HHour:MMinute（正时长按整分钟向上取整，零或负值归零）。</summary>
-    private static string FormatStepHourMinute(TimeSpan d)
+    // 剩余不足一秒仍显示一秒，仅在阶段结束时归零。
+    private static string FormatPhaseTime(TimeSpan d)
     {
-        if (d <= TimeSpan.Zero) return "0Hour:0Minute";
-        var totalMinutes = (d.Ticks - 1) / TimeSpan.TicksPerMinute + 1;
-        return $"{totalMinutes / 60}Hour:{totalMinutes % 60}Minute";
+        var seconds = d <= TimeSpan.Zero ? 0 : (d.Ticks - 1) / TimeSpan.TicksPerSecond + 1;
+        return $"{seconds / 3600:00}:{seconds / 60 % 60:00}:{seconds % 60:00}";
     }
 
     private static string FormatElapsed(TimeSpan duration)

@@ -355,6 +355,9 @@ public static class InstrumentCommands
     }
 }
 
+/// <summary>在仪器创建时解析并保留的关断地址和确认指令。</summary>
+public sealed record SupplyShutdownTarget(string Address, string OffCommand, string CompletionQuery, string ErrorQuery);
+
 /// <summary>基于 SCPI 的电源与电流表，指令模板来自工程配置。</summary>
 public sealed class ScpiBench : IPowerSupply, ICurrentMeter, IDisposable
 {
@@ -365,11 +368,14 @@ public sealed class ScpiBench : IPowerSupply, ICurrentMeter, IDisposable
     // 插进去的话，连接复位时"写命令可能没送到"的报错会落到轮询上，确认查询再在新连接上回 1，写命令就被当成执行过了
     private readonly SemaphoreSlim _psuOperation = new(1, 1);
     private double? _programmedVoltage;
+    public SupplyShutdownTarget ShutdownTarget { get; }
 
     public ScpiBench(InstrumentConfig cfg)
     {
         _cfg = cfg;
-        _psu = ScpiSessions.Create(cfg.PowerSupplyAddress);
+        ShutdownTarget = new(ScpiSessions.ResolveConfiguredAddress(cfg.PowerSupplyAddress), cfg.PowerSupplyOffCommand,
+            cfg.PowerSupplyCompletionQuery, cfg.PowerSupplyErrorQuery);
+        _psu = ScpiSessions.CreateResolved(ShutdownTarget.Address);
         _meter = ScpiSessions.IsSameResource(cfg.PowerSupplyAddress, cfg.MeterAddress)
             ? _psu
             : ScpiSessions.Create(cfg.MeterAddress);
@@ -379,6 +385,7 @@ public sealed class ScpiBench : IPowerSupply, ICurrentMeter, IDisposable
     internal ScpiBench(InstrumentConfig cfg, IScpiSession psu, IScpiSession meter)
     {
         _cfg = cfg;
+        ShutdownTarget = new(cfg.PowerSupplyAddress, cfg.PowerSupplyOffCommand, cfg.PowerSupplyCompletionQuery, cfg.PowerSupplyErrorQuery);
         _psu = psu;
         _meter = meter;
     }

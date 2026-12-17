@@ -38,13 +38,14 @@ public readonly record struct ManualOpResult(bool Success, string Message);
 public partial class MainViewModel
 {
     private CommandRelayBoard? _hwRelays;
+    private SimulatedRelayBoard? _simulatedManualRelays;
     private string _hwRelaysAddr = "";
     private readonly SemaphoreSlim _dmcManualIo = new(1, 1);
 
-    internal bool HasDmcManualMode => _bench.Stations.Any(station => station?.DmcManual is not null);
+    internal bool HasDmcManualMode => !IsSimulationActive && _bench.Stations.Any(station => station?.DmcManual is not null);
 
     internal bool HasDmcManualMapping(int? stationIndex) =>
-        stationIndex is int index && _bench.Station(index)?.DmcManual is not null;
+        !IsSimulationActive && stationIndex is int index && _bench.Station(index)?.DmcManual is not null;
 
     internal Task<(bool Kl30, bool Ignition)> OperateDmcManualAsync(int? stationIndex, string? signal, bool high,
         CancellationToken ct) =>
@@ -167,7 +168,7 @@ public partial class MainViewModel
     {
         if (IsRunning)
             throw new InvalidOperationException("Stop the automatic test before using DMC manual control.");
-        if (ResolveManualHub(stationIndex) is not { Simulated: false })
+        if (IsSimulationActive || Project.UseSimulation || ResolveManualHub(stationIndex) is not { Simulated: false })
             throw new InvalidOperationException("DMC manual control requires Hardware Mode.");
         if (stationIndex is not int index || _bench.Station(index)?.DmcManual is not { } mapping)
             throw new InvalidOperationException("No verified DMC manual mapping for this module.");
@@ -177,13 +178,18 @@ public partial class MainViewModel
     /// <summary>解析手动调试目标对应的 DeviceHub（支持指定 DV 工位序号或单 DUT）。</summary>
     public DeviceHub? ResolveManualHub(int? stationIndex = null)
     {
+        if (Project.UseSimulation != IsSimulationActive) return null;
         if (IsDv)
         {
             var idx = stationIndex ?? SelectedStation?.Index ?? 0;
             if (idx >= 0 && idx < Stations.Count)
-                return StationHub(Stations[idx]);
+            {
+                var stationHub = StationHub(Stations[idx]);
+                return stationHub?.Simulated == IsSimulationActive ? stationHub : null;
+            }
+            return null;
         }
-        return Hub;
+        return Hub.Simulated == IsSimulationActive ? Hub : null;
     }
 
     private (IPowerSupply? Psu, ICurrentMeter? Meter) ResolveBenchInstruments(DeviceHub hub)
@@ -195,6 +201,11 @@ public partial class MainViewModel
 
     private IRelayBoard? ResolveRelayBoard(out string hint)
     {
+        if (IsSimulationActive || Project.UseSimulation)
+        {
+            hint = Loc.T("Sim.Badge");
+            return _simulatedManualRelays ??= new SimulatedRelayBoard();
+        }
         var addr = (_bench.Power.RelayAddress ?? "").Trim();
         if (string.IsNullOrEmpty(addr))
         {
@@ -347,6 +358,7 @@ public partial class MainViewModel
 
     internal void DisposeManualRelays()
     {
+        _simulatedManualRelays = null;
         _hwRelays?.Dispose();
         _hwRelays = null;
         _hwRelaysAddr = "";

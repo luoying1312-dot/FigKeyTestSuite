@@ -13,6 +13,93 @@ namespace FigKeyTestSuite.Core.Scripts;
 
 public sealed partial class ScriptLabViewExecutor
 {
+    private static readonly ConcurrentDictionary<(int StationIndex, int CardIndex, int Channel), (LegacyLvdsStartCompSpec Spec, string StartParams)> ActiveLvdsCompareSpecs = new();
+
+    internal static void ClearActiveLvdsCompareSpecs(int stationIndex)
+    {
+        foreach (var key in ActiveLvdsCompareSpecs.Keys)
+        {
+            if (key.StationIndex == stationIndex)
+                ActiveLvdsCompareSpecs.TryRemove(key, out _);
+        }
+    }
+
+    internal static bool ShouldDelayAbtCameraSettle(LegacyLvdsStartCompSpec spec) =>
+        spec.Label.StartsWith("ABT", StringComparison.OrdinalIgnoreCase);
+
+    internal static bool ShouldRestartLvdsCompareOnRetry(IReadOnlyList<Measurement>? lastMeasures) =>
+        lastMeasures is { Count: > 0 } &&
+        lastMeasures.Any(m => m.Pass == false && m.Name.Contains("rgb_cnt_pixel", StringComparison.OrdinalIgnoreCase));
+
+    private static int ApplyAndStartLvdsCompare(int id, LegacyLvdsStartCompSpec spec, string startParams)
+    {
+        if (NativeWorkerProxy.IsSupported)
+        {
+            var cfgRc = NativeWorkerProxy.Lvds.LvdsSetStatisticsPixel(id, spec.Channel, spec.StatisticsPixelRgb);
+            if (cfgRc == 0) cfgRc = NativeWorkerProxy.Lvds.LvdsSetIgnoredPixel(id, spec.Channel, spec.IgnoredPixelRgb);
+            if (cfgRc == 0) cfgRc = NativeWorkerProxy.Lvds.LvdsSetCompareArea(id, spec.Channel, spec.StartX, spec.EndX, spec.StartY, spec.EndY);
+            if (cfgRc == 0 && NativeWorkerProxy.Lvds.LvdsSetErrorPixelCountThreshold(id, spec.Channel, spec.ErrorPixelThreshold) is { Supported: true, Value: var workerThrRc })
+                cfgRc = workerThrRc;
+            if (cfgRc != 0) return cfgRc;
+            var rc = NativeWorkerProxy.Lvds.LvdsStartComparison(id, startParams);
+            if (rc == -31)
+            {
+                _ = NativeWorkerProxy.Lvds.LvdsStopChannelComparison(id, spec.Channel);
+                rc = NativeWorkerProxy.Lvds.LvdsStartComparison(id, startParams);
+            }
+            return rc;
+        }
+        else
+        {
+            var cfgRc = LvdsNativeClient.LvdsSetStatisticsPixel(id, spec.Channel, spec.StatisticsPixelRgb);
+            if (cfgRc == 0) cfgRc = LvdsNativeClient.LvdsSetIgnoredPixel(id, spec.Channel, spec.IgnoredPixelRgb);
+            if (cfgRc == 0) cfgRc = LvdsNativeClient.LvdsSetCompareArea(id, spec.Channel, spec.StartX, spec.EndX, spec.StartY, spec.EndY);
+            if (cfgRc == 0 && LvdsNativeClient.TrySetErrorPixelCountThreshold(id, spec.Channel, spec.ErrorPixelThreshold, out var thrRc))
+                cfgRc = thrRc;
+            if (cfgRc != 0) return cfgRc;
+            var rc = LvdsNativeClient.LvdsStartComparison(id, startParams);
+            if (rc == -31)
+            {
+                _ = LvdsNativeClient.LvdsStopChannelComparison(id, spec.Channel);
+                rc = LvdsNativeClient.LvdsStartComparison(id, startParams);
+            }
+            return rc;
+        }
+    }
+
+    /// <summary>LVDS 比对启动至少尝试的次数（默认值，可在「高级参数」修改）：脚本通常只给 1 次，这里保证失败后自动再试一次。</summary>
+    internal const int LvdsStartMinAttempts = 2;
+
+    /// <summary>自动重试前的最短等待（毫秒）。脚本给的重试间隔更长时以脚本为准。</summary>
+    internal const int LvdsStartRetryDelayMs = 500;
+
+    /// <summary>
+    /// 启动 LVDS 通道比对，失败时先停掉该通道（清掉可能半启动的状态）再重试。
+    /// 驱动偶尔会立即返回错误：2026-12-16 台架10 J3 CH2 返回 -37，同一步之前 10 次都正常，而脚本只给 1 次机会，
+    /// 结果后面的 LvdsResult 读到 0 像素。返回最后一次的返回码、实际尝试次数和第一次的返回码。
+    /// </summary>
+    internal static async Task<(int Rc, int Attempts, int FirstRc)> StartLvdsCompareWithRetryAsync(
+        Func<int> start, Action stopChannel, int scriptRetryCount, int scriptRetryDelayMs, CancellationToken ct,
+        int minAttempts = LvdsStartMinAttempts, int minRetryDelayMs = LvdsStartRetryDelayMs)
+    {
+        var attempts = Math.Max(scriptRetryCount, Math.Max(1, minAttempts));
+        var rc = -1;
+        var firstRc = 0;
+        for (var attempt = 1; attempt <= attempts; attempt++)
+        {
+            ct.ThrowIfCancellationRequested();
+            if (attempt > 1)
+            {
+                try { stopChannel(); } catch { /* 停止失败不影响重试 */ }
+                await Task.Delay(Math.Max(scriptRetryDelayMs, Math.Max(0, minRetryDelayMs)), ct).ConfigureAwait(false);
+            }
+            rc = start();
+            if (attempt == 1) firstRc = rc;
+            if (rc == 0) return (0, attempt, firstRc);
+        }
+        return (rc, attempts, firstRc);
+    }
+
     internal static string BuildLvdsStartParams(string imagePath, int channel, int intervalMs, int refTimeoutMs) =>
         $"--imagePath {imagePath} --channel {channel} --threshold 30 --interval {intervalMs} --refTimeout {refTimeoutMs} --imageFormat png";
 
@@ -54,6 +141,7 @@ public sealed partial class ScriptLabViewExecutor
     private static async Task ExecuteLvdsAsync(string lvType, string command, JsonArray? aiJudges, string minText, string maxText, string unit,
         int retryCount, int retryDelayMs, bool violate, TestResult result, TestContext ctx, CancellationToken ct)
     {
+        var tuning = ctx.Project.Uts?.Tuning ?? new RuntimeTuning();   // 「高级参数」页的重试与等待
         if (lvType.Equals("LvdsTouch", StringComparison.OrdinalIgnoreCase))
         {
             var (card, channel) = ParseLegacyLvdsStop(command);
@@ -81,6 +169,7 @@ public sealed partial class ScriptLabViewExecutor
         if (lvType.Equals("LvdsStopComp", StringComparison.OrdinalIgnoreCase))
         {
             var (card, channel) = ParseLegacyLvdsStop(command);
+            ActiveLvdsCompareSpecs.TryRemove((ctx.StationIndex, card, channel), out _);
             if (!ctx.Simulated)
             {
                 var id = ctx.Hub.GetLvdsInstance(card);
@@ -99,8 +188,13 @@ public sealed partial class ScriptLabViewExecutor
         if (lvType.Equals("LvdsStartComp", StringComparison.OrdinalIgnoreCase))
         {
             var spec = ParseLegacyLvdsStartComp(command);
+            var startNote = "";
             if (!ctx.Simulated)
             {
+                // ABT 屏在 DMS/OMS1/OMS2/NGX 四路摄像头刚拉起后立即比对时，部分画面尚未渲染出图，
+                // 额外等待（默认 3 s，「高级参数」可改）再抓参考帧 REF，避免参考帧缺图导致后续 rgb_cnt_pixel 偏低或为 0。
+                if (ShouldDelayAbtCameraSettle(spec) && tuning.AbtCameraSettleMs > 0)
+                    await Task.Delay(tuning.AbtCameraSettleMs, ct).ConfigureAwait(false);
                 var id = EnsureLegacyLvdsConnected(spec.CardIndex, ctx);
                 // 与屏幕采集显示窗口共用同一目录规则（LvdsImageStore）
                 var imgDir = LvdsImageStore.ChannelDirectory(ctx.StationIndex, spec.CardIndex, spec.Channel);
@@ -110,61 +204,25 @@ public sealed partial class ScriptLabViewExecutor
                 // Match LabVIEW Lvds Start Comparison.vi exact argument syntax (unquoted path, default --threshold 30 = 0x1E).
                 var startParams = BuildLvdsStartParams(imgPathArg, spec.Channel, spec.IntervalMs, refTimeout);
 
-                var lastRc = -1;
-                for (var attempt = 1; attempt <= retryCount; attempt++)
-                {
-                    if (attempt > 1 && retryDelayMs > 0)
-                        await Task.Delay(retryDelayMs, ct).ConfigureAwait(false);
-                    if (NativeWorkerProxy.IsSupported)
-                    {
-                        var cfgRc = NativeWorkerProxy.Lvds.LvdsSetStatisticsPixel(id, spec.Channel, spec.StatisticsPixelRgb);
-                        if (cfgRc == 0) cfgRc = NativeWorkerProxy.Lvds.LvdsSetIgnoredPixel(id, spec.Channel, spec.IgnoredPixelRgb);
-                        if (cfgRc == 0) cfgRc = NativeWorkerProxy.Lvds.LvdsSetCompareArea(id, spec.Channel, spec.StartX, spec.EndX, spec.StartY, spec.EndY);
-                        if (cfgRc == 0 && NativeWorkerProxy.Lvds.LvdsSetErrorPixelCountThreshold(id, spec.Channel, spec.ErrorPixelThreshold) is { Supported: true, Value: var workerThrRc })
-                            cfgRc = workerThrRc;
-                        if (cfgRc != 0)
-                        {
-                            lastRc = cfgRc;
-                            continue;
-                        }
-                        lastRc = NativeWorkerProxy.Lvds.LvdsStartComparison(id, startParams);
-                        if (lastRc == -31)
-                        {
-                            _ = NativeWorkerProxy.Lvds.LvdsStopChannelComparison(id, spec.Channel);
-                            lastRc = NativeWorkerProxy.Lvds.LvdsStartComparison(id, startParams);
-                        }
-                    }
-                    else
-                    {
-                        var cfgRc = LvdsNativeClient.LvdsSetStatisticsPixel(id, spec.Channel, spec.StatisticsPixelRgb);
-                        if (cfgRc == 0) cfgRc = LvdsNativeClient.LvdsSetIgnoredPixel(id, spec.Channel, spec.IgnoredPixelRgb);
-                        if (cfgRc == 0) cfgRc = LvdsNativeClient.LvdsSetCompareArea(id, spec.Channel, spec.StartX, spec.EndX, spec.StartY, spec.EndY);
-                        if (cfgRc == 0 && LvdsNativeClient.TrySetErrorPixelCountThreshold(id, spec.Channel, spec.ErrorPixelThreshold, out var thrRc))
-                            cfgRc = thrRc;
-                        if (cfgRc != 0)
-                        {
-                            lastRc = cfgRc;
-                            continue;
-                        }
-                        lastRc = LvdsNativeClient.LvdsStartComparison(id, startParams);
-                        if (lastRc == -31)
-                        {
-                            _ = LvdsNativeClient.LvdsStopChannelComparison(id, spec.Channel);
-                            lastRc = LvdsNativeClient.LvdsStartComparison(id, startParams);
-                        }
-                    }
-                    if (lastRc == 0) break;
-                }
+                var (lastRc, attempts, firstRc) = await StartLvdsCompareWithRetryAsync(
+                    () => ApplyAndStartLvdsCompare(id, spec, startParams),
+                    () => _ = NativeWorkerProxy.IsSupported
+                        ? NativeWorkerProxy.Lvds.LvdsStopChannelComparison(id, spec.Channel)
+                        : LvdsNativeClient.LvdsStopChannelComparison(id, spec.Channel),
+                    retryCount, retryDelayMs, ct, tuning.LvdsStartMinAttempts, tuning.LvdsStartRetryDelayMs).ConfigureAwait(false);
                 if (lastRc != 0)
                 {
                     result.Measurements.Add(Measurement.Number($"{spec.Label}_J{spec.CardIndex + 1}_CH{spec.Channel}", 0, "bool", 1, 1));
                     result.Status = TestStatus.Fail;
-                    result.Message = $"LvdsStartComparison failed after {retryCount} attempt(s) (rc={lastRc}, args='{startParams}').";
+                    var firstNote = firstRc != lastRc ? $", first rc={firstRc}" : "";
+                    result.Message = $"LvdsStartComparison failed after {attempts} attempt(s) (rc={lastRc}{firstNote}, args='{startParams}').";
                     return;
                 }
+                ActiveLvdsCompareSpecs[(ctx.StationIndex, spec.CardIndex, spec.Channel)] = (spec, startParams);
+                if (attempts > 1) startNote = $" (attempt {attempts}, first rc={firstRc})";
             }
             result.Measurements.Add(Measurement.Number($"{spec.Label}_J{spec.CardIndex + 1}_CH{spec.Channel}", violate ? 0 : 1, "bool", 1, 1));
-            result.JudgeFromMeasurements($"LVDS compare started on J{spec.CardIndex + 1} CH{spec.Channel}");
+            result.JudgeFromMeasurements($"LVDS compare started on J{spec.CardIndex + 1} CH{spec.Channel}{startNote}");
             return;
         }
 
@@ -178,10 +236,26 @@ public sealed partial class ScriptLabViewExecutor
                 var id = EnsureLegacyLvdsConnected(card, ctx);
                 List<Measurement>? lastMeasures = null;
                 var lastRc = -1;
+                var restartedCompare = false;
                 for (var attempt = 1; attempt <= retryCount; attempt++)
                 {
+                    ct.ThrowIfCancellationRequested();
                     if (attempt > 1 && retryDelayMs > 0)
                         await Task.Delay(retryDelayMs, ct).ConfigureAwait(false);
+                    // 若首次读取仅因 rgb_cnt_pixel 不达标失败（例如摄像头晚出图导致初始 REF 抓早），
+                    // 重试时重抓一次参考帧再重新读取像素统计，避免 3 次重试反复返回过时的初始统计值。
+                    if (attempt > 1 && !restartedCompare &&
+                        ShouldRestartLvdsCompareOnRetry(lastMeasures) &&
+                        ActiveLvdsCompareSpecs.TryGetValue((ctx.StationIndex, card, channel), out var saved))
+                    {
+                        restartedCompare = true;
+                        _ = NativeWorkerProxy.IsSupported
+                            ? NativeWorkerProxy.Lvds.LvdsStopChannelComparison(id, channel)
+                            : LvdsNativeClient.LvdsStopChannelComparison(id, channel);
+                        _ = ApplyAndStartLvdsCompare(id, saved.Spec, saved.StartParams);
+                        // 与 LVDS_Test-R065 Wait_1000 对齐：重抓参考帧后等待板卡完成首帧像素统计再读取，避免立即读回 0 像素。
+                        if (tuning.LvdsRestartSettleMs > 0) await Task.Delay(tuning.LvdsRestartSettleMs, ct).ConfigureAwait(false);
+                    }
                     LvdsNativeClient.LvdsImageStatus status;
                     lastRc = NativeWorkerProxy.IsSupported
                         ? NativeWorkerProxy.Lvds.LvdsGetImageCompareStatus(id, channel, out status)
@@ -471,7 +545,7 @@ public sealed partial class ScriptLabViewExecutor
         result.JudgeFromMeasurements($"{lvType} completed");
     }
 
-    private static List<Measurement> BuildLvdsResultMeasurements(string prefix, int card, int channel, JsonArray? aiJudges,
+    internal static List<Measurement> BuildLvdsResultMeasurements(string prefix, int card, int channel, JsonArray? aiJudges,
         LvdsNativeClient.LvdsImageStatus status, int errorCount)
     {
         var list = new List<Measurement>();
@@ -494,7 +568,7 @@ public sealed partial class ScriptLabViewExecutor
                     "width" => status.Width,
                     "height" => status.Height,
                     "fps" => status.Fps,
-                    "count" or "err_count" => Math.Max(0, errorCount),
+                    "count" or "err_count" or "errcount" or "error_count" or "errorcount" => Math.Max(0, errorCount),
                     _ => status.Fps
                 };
                 var val = rawVal * factor + offset;

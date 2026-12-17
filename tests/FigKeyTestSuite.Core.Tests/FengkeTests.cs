@@ -392,8 +392,10 @@ public sealed class FengkeTests
         var snapshot = await collector.ReadSnapshotAsync();
         Assert.Equal(8, snapshot.CurrentsmA.Count);
         Assert.InRange(snapshot.CurrentsmA[0], 0.45, 0.55);
+        Assert.Equal(0.60, snapshot.PeakCurrentsmA[0], 3);
         Assert.Equal(280, snapshot.CurrentsmA[1], 3);
         Assert.True(double.IsNaN(snapshot.CurrentsmA[3]));            // 未接的通道
+        Assert.True(double.IsNaN(snapshot.PeakCurrentsmA[3]));
         Assert.Equal(12.0, snapshot.VoltagesV[0], 3);
         Assert.True(snapshot.Frames > 3);
         Assert.Equal(280, await collector.MeasureCurrentmAAsync(), 3);

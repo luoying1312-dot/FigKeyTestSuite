@@ -20,14 +20,22 @@ namespace FigKeyTestSuite.App.Views;
 public partial class UtsConfigWindow : Window
 {
     private readonly MainViewModel _vm;
+    private Func<Task> _restoreConfiguration;
+    private string? _pendingSequence;
+    private string? _pendingPower;
+    private bool _committed;
+    private bool _restoring;
+    private bool _reloading;
 
     public UtsConfigWindow(MainViewModel vm)
     {
         InitializeComponent();
         _vm = vm;
+        _restoreConfiguration = vm.CaptureConfigurationRollback();
         _vm.Project.EnsureStations();
         _vm.Project.Uts.EnsureStationBts();
         ScpiSessions.RegisterNiMaxAliases(_vm.Project.Uts.NiMaxInstruments);
+        CompleteStationTxIps();
 
         if (_vm.HasLoadedScript && string.IsNullOrWhiteSpace(_vm.Project.Uts.TestCaseName) && !string.IsNullOrWhiteSpace(_vm.EditableScriptPath))
             _vm.Project.Uts.TestCaseName = Path.GetFileNameWithoutExtension(_vm.EditableScriptPath);
@@ -43,6 +51,43 @@ public partial class UtsConfigWindow : Window
         UpdateConfigStatusBanner();
         _vm.PropertyChanged += OnViewModelPropertyChanged;
         Closed += (_, _) => _vm.PropertyChanged -= OnViewModelPropertyChanged;
+    }
+
+    protected override async void OnClosing(CancelEventArgs e)
+    {
+        base.OnClosing(e);
+        if (_committed || e.Cancel) return;
+        if (_restoring || _reloading)
+        {
+            e.Cancel = true;
+            return;
+        }
+        var restore = _restoreConfiguration();
+        if (restore.IsCompletedSuccessfully) return;
+        e.Cancel = true;
+        _restoring = true;
+        IsEnabled = false;
+        try
+        {
+            await System.Windows.Threading.Dispatcher.Yield();
+            await restore;
+            _committed = true;
+            Close();
+        }
+        catch (Exception error)
+        {
+            IsEnabled = true;
+            _restoring = false;
+            MessageBox.Show(this, error.Message, Loc.T("Cfg.Title"), MessageBoxButton.OK, MessageBoxImage.Error);
+        }
+    }
+
+    private bool CanApplyPaths()
+    {
+        if (_reloading) return false;
+        if (_pendingSequence is null && _pendingPower is null) return true;
+        MessageBox.Show(this, Loc.T("Cfg.ReloadBeforeApply"), Loc.T("Cfg.Title"), MessageBoxButton.OK, MessageBoxImage.Information);
+        return false;
     }
 
     private void UpdateConfigStatusBanner()
@@ -71,7 +116,6 @@ public partial class UtsConfigWindow : Window
             TestCaseBox.Text = _vm.Project.Uts.TestCaseName;
             GroupsGrid.Items.Refresh();
             PowerStepGrid.Items.Refresh();
-            SequenceGrid.Items.Refresh();
             UpdateConfigStatusBanner();
         }
         else if (e.PropertyName is nameof(MainViewModel.HasCycle) or nameof(MainViewModel.CycleName))
@@ -84,12 +128,9 @@ public partial class UtsConfigWindow : Window
 
     private void RefreshFileBoxes()
     {
-        var profileId = _vm.SelectedProfile?.Id ?? _vm.Project.ProductId;
-        DutConfigPathBox.Text = Path.Combine(AppContext.BaseDirectory, "profiles", $"{profileId}.profile.json");
-        SequencePathBox.Text = _vm.EditableScriptPath;
-        PowerScriptPathBox.Text = _vm.Project.CycleScriptPath;
+        SequencePathBox.Text = _pendingSequence ?? _vm.EditableScriptPath;
+        PowerScriptPathBox.Text = _pendingPower ?? _vm.Project.CycleScriptPath;
         TestConfigPathBox.Text = _vm.Project.Uts.SelectedTestConfigPath;
-        CycleScriptBox.Text = _vm.Project.CycleScriptPath;
     }
 
     private void SyncAllGroupsCheckbox()
@@ -120,6 +161,8 @@ public partial class UtsConfigWindow : Window
     {
         DataContext = null;
         DataContext = _vm;
+        foreach (var st in _vm.Stations) st.NotifyTxIpsChanged();
+        RefreshGridSafely(StationsConfigGrid);
         RefreshFileBoxes();
         SyncAllGroupsCheckbox();
         SyncAllPowerStepsCheckbox();
@@ -273,23 +316,56 @@ public partial class UtsConfigWindow : Window
         return v;
     }
 
+    /// <summary>
+    /// 模拟测试开关：必须是管理员。未登录时先弹出管理员登录窗口；打开前再弹一次风险确认。
+    /// 开关状态只由 <see cref="MainViewModel.SimulationModeEnabled"/> 决定，点击本身不改变它。
+    /// </summary>
+    private async void OnSimulationToggleClick(object sender, RoutedEventArgs e)
+    {
+        var target = !_vm.SimulationModeEnabled;
+        SimulationToggle.IsEnabled = false;
+        try
+        {
+            if (_vm.IsRunning || _vm.IsShuttingDown)
+            {
+                MessageBox.Show(this, Loc.T("Sim.BusyRunning"), Loc.T("Sim.Card"), MessageBoxButton.OK, MessageBoxImage.Information);
+                return;
+            }
+            if (!_vm.AdminSession.IsAuthenticated)
+            {
+                var login = MessageBox.Show(this, Loc.T("Sim.LoginPrompt"), Loc.T("Sim.PermissionTitle"),
+                    MessageBoxButton.YesNo, MessageBoxImage.Warning, MessageBoxResult.Yes);
+                if (login != MessageBoxResult.Yes) return;
+                var userWindow = new UtsUserWindow(_vm) { Owner = this };
+                userWindow.SelectAdminRoleForScreenshot();
+                userWindow.ShowDialog();
+                if (!_vm.AdminSession.IsAuthenticated)
+                {
+                    MessageBox.Show(this, Loc.T("Sim.AdminRequired"), Loc.T("Sim.PermissionTitle"), MessageBoxButton.OK, MessageBoxImage.Warning);
+                    return;
+                }
+            }
+            if (target && MessageBox.Show(this, Loc.T("Sim.EnableConfirmBody"), Loc.T("Sim.EnableConfirmTitle"),
+                    MessageBoxButton.YesNo, MessageBoxImage.Warning, MessageBoxResult.No) != MessageBoxResult.Yes)
+                return;
+            if (!await _vm.SetSimulationModeAsync(target))
+                MessageBox.Show(this, _vm.SimulationToggleDenialReason() ?? _vm.RunInfoText, Loc.T("Sim.Card"), MessageBoxButton.OK, MessageBoxImage.Warning);
+        }
+        finally
+        {
+            // 点击会先翻转按钮；这里按实际状态复位
+            SimulationToggle.GetBindingExpression(System.Windows.Controls.Primitives.ToggleButton.IsCheckedProperty)?.UpdateTarget();
+            SimulationToggle.SetCurrentValue(System.Windows.Controls.Primitives.ToggleButton.IsCheckedProperty, _vm.SimulationModeEnabled);
+            SimulationToggle.IsEnabled = true;
+        }
+    }
+
     private void OnToggleGroupCheckClick(object sender, RoutedEventArgs e)
     {
         if (sender is FrameworkElement { DataContext: TestNodeViewModel grp })
         {
             grp.IsChecked = grp.IsChecked != true;
             SyncAllGroupsCheckbox();
-            SequenceGrid.Items.Refresh();
-        }
-    }
-
-    private void OnToggleStepCheckClick(object sender, RoutedEventArgs e)
-    {
-        if (sender is FrameworkElement { DataContext: TestNodeViewModel step })
-        {
-            step.IsChecked = step.IsChecked != true;
-            SyncAllGroupsCheckbox();
-            GroupsGrid.Items.Refresh();
         }
     }
 
@@ -301,7 +377,6 @@ public partial class UtsConfigWindow : Window
             _vm.UncheckAllCommand.Execute(null);
 
         GroupsGrid.Items.Refresh();
-        SequenceGrid.Items.Refresh();
         SyncAllGroupsCheckbox();
     }
 
@@ -361,33 +436,31 @@ public partial class UtsConfigWindow : Window
         }
     }
 
-    private async Task SelectPendingSequencePathAsync(string path)
+    private Task SelectPendingSequencePathAsync(string path)
     {
-        if (_vm.HasLoadedScript)
-            await _vm.ClearLoadedScriptAsync(path);
-        else
-            _vm.SetPendingScriptPath(path);
-
+        _pendingSequence = path;
         RefreshFileBoxes();
-        SyncAllGroupsCheckbox();
-        TestCaseBox.Text = _vm.Project.Uts.TestCaseName;
-        GroupsGrid.Items.Refresh();
-        SequenceGrid.Items.Refresh();
         ConfigStatusText.Text = Loc.F("Cfg.Status.SelectedPendingSeq", Path.GetFileName(path));
+        return Task.CompletedTask;
     }
 
     private async void OnReloadSequence(object sender, RoutedEventArgs e)
     {
+        if (_reloading) return;
+        _reloading = true;
         var btn = sender as Button;
         if (btn is not null) btn.IsEnabled = false;
         try
         {
-            var seqPath = !string.IsNullOrWhiteSpace(SequencePathBox.Text) && File.Exists(SequencePathBox.Text)
-                ? SequencePathBox.Text
-                : _vm.EditableScriptPath;
+            var seqPath = SequencePathBox.Text.Trim();
             var pwrPath = PowerScriptPathBox.Text?.Trim() ?? "";
 
             var hasSeq = !string.IsNullOrWhiteSpace(seqPath) && File.Exists(seqPath);
+            if (!hasSeq && seqPath.Length > 0)
+            {
+                ConfigStatusText.Text = Loc.F("Cfg.Status.SeqRefreshFailed", Path.GetFileName(seqPath));
+                return;
+            }
             var hasPwrPath = !string.IsNullOrWhiteSpace(pwrPath);
             if (!hasSeq && !hasPwrPath)
             {
@@ -435,12 +508,13 @@ public partial class UtsConfigWindow : Window
                 _vm.UnloadCycleScriptCommand.Execute(null);
             }
 
+            _pendingSequence = null;
+            _pendingPower = null;
             RefreshFileBoxes();
             SyncAllGroupsCheckbox();
             SyncAllPowerStepsCheckbox();
             GroupsGrid.Items.Refresh();
             PowerStepGrid.Items.Refresh();
-            SequenceGrid.Items.Refresh();
             ConfigStatusText.Text = Loc.F("Cfg.Status.RefreshedSummary", _vm.FunctionGroups.Count, _vm.PowerSteps.Count);
         }
         catch (Exception ex)
@@ -450,6 +524,7 @@ public partial class UtsConfigWindow : Window
         }
         finally
         {
+            _reloading = false;
             if (btn is not null) btn.IsEnabled = true;
         }
     }
@@ -480,7 +555,7 @@ public partial class UtsConfigWindow : Window
 
     private void SelectPendingPowerPath(string path)
     {
-        _vm.SetPendingCycleScriptPath(path);
+        _pendingPower = path;
         RefreshFileBoxes();
         SyncAllPowerStepsCheckbox();
         PowerStepGrid.Items.Refresh();
@@ -521,9 +596,9 @@ public partial class UtsConfigWindow : Window
 
     private void OnClearPowerScript(object sender, RoutedEventArgs e)
     {
+        _pendingPower = null;
         _vm.UnloadCycleScriptCommand.Execute(null);
         PowerScriptPathBox.Text = "";
-        CycleScriptBox.Text = "";
         RefreshFileBoxes();
         SyncAllPowerStepsCheckbox();
         PowerStepGrid.Items.Refresh();
@@ -550,44 +625,6 @@ public partial class UtsConfigWindow : Window
         var val = int.TryParse(box.Text.Trim(), out var current) ? current : min;
         val = Math.Clamp(val + delta, min, max);
         box.Text = val.ToString();
-    }
-
-    private void OnBrowseDutConfig(object sender, RoutedEventArgs e)
-    {
-        var dlg = new OpenFileDialog
-        {
-            Title = Loc.T("Cfg.Dlg.DutTitle"),
-            Filter = Loc.T("Cfg.Dlg.DutFilter"),
-            InitialDirectory = Directory.Exists(Path.Combine(AppContext.BaseDirectory, "profiles"))
-                ? Path.Combine(AppContext.BaseDirectory, "profiles")
-                : AppContext.BaseDirectory
-        };
-        if (dlg.ShowDialog(this) != true) return;
-
-        try
-        {
-            var profile = JsonSerializer.Deserialize<ProductProfile>(File.ReadAllText(dlg.FileName), ConfigStore.JsonOptions);
-            if (profile is null) throw new InvalidDataException("Configuration file is empty or invalid.");
-
-            var existing = _vm.Profiles.FirstOrDefault(p => string.Equals(p.Id, profile.Id, StringComparison.OrdinalIgnoreCase));
-            if (existing is not null)
-            {
-                var idx = _vm.Profiles.IndexOf(existing);
-                _vm.Profiles[idx] = profile;
-            }
-            else
-            {
-                _vm.Profiles.Add(profile);
-            }
-            _vm.RegisterBaseProfileDiag(profile);
-            _vm.SelectedProfile = profile;
-            DutConfigPathBox.Text = dlg.FileName;
-            ConfigStatusText.Text = Loc.F("Cfg.Status.LoadedDut", profile.DisplayName);
-        }
-        catch (Exception ex)
-        {
-            MessageBox.Show(this, Loc.F("Cfg.Msg.ReadDutFailed", ex.Message), Loc.T("Cfg.Msg.DutTitle"), MessageBoxButton.OK, MessageBoxImage.Warning);
-        }
     }
 
     private void OnBrowsePowerConfig(object sender, RoutedEventArgs e)
@@ -619,20 +656,28 @@ public partial class UtsConfigWindow : Window
         ConfigStatusText.Text = Loc.F("Cfg.Status.ReportDir", dlg.FolderName);
     }
 
-    private void OnBrowseCycleScript(object sender, RoutedEventArgs e)
+    /// <summary>
+    /// Module IP 表只填了末段（如 231 / 241）的工位补成完整 IP：优先用本机本工位命名网卡（DUT{n}TX / DUT{n}VLAN1{n}）的实际地址。
+    /// 改动走工位属性，取消窗口时随配置回滚一起还原。
+    /// </summary>
+    private void CompleteStationTxIps()
     {
-        var dlg = new OpenFileDialog
+        var nics = FigKeyTestSuite.Core.Comm.StationNicIps.LocalIpv4Nics();
+        var prefix = (_vm.Project.Uts.Tuning ?? new RuntimeTuning()).DutSubnetPrefix;
+        foreach (var st in _vm.Stations)
         {
-            Title = Loc.T("Cfg.Dlg.CycleTitle"),
-            Filter = Loc.T("Cfg.Dlg.CycleFilter"),
-            InitialDirectory = Directory.Exists(_vm.TestPowerDir) ? _vm.TestPowerDir : AppContext.BaseDirectory
-        };
-        if (dlg.ShowDialog(this) != true) return;
+            st.TxIpEndP7 = FigKeyTestSuite.Core.Comm.StationNicIps.Complete(st.TxIpEndP7, st.Index, vlan: false, nics, prefix);
+            st.TxIpEndP8 = FigKeyTestSuite.Core.Comm.StationNicIps.Complete(st.TxIpEndP8, st.Index, vlan: true, nics, prefix);
+        }
+    }
 
-        _vm.LoadCycleScript(dlg.FileName, switchToCycleTab: false);
-        RefreshFileBoxes();
-        PowerStepGrid.Items.Refresh();
-        ConfigStatusText.Text = Loc.F("Cfg.Status.LoadedCycle", Path.GetFileName(dlg.FileName));
+    /// <summary>「高级参数」页：全部恢复为默认值（与改为可配置之前的行为一致），点确定 / 更新应用后保存。</summary>
+    private void OnTuningResetDefaults(object sender, RoutedEventArgs e)
+    {
+        _vm.Project.Uts.Tuning = new RuntimeTuning();
+        _vm.MarkProjectDirty();
+        RefreshBindings();
+        ConfigStatusText.Text = Loc.T("Cfg.Status.TuningReset");
     }
 
     private void OnStationsAllOn(object sender, RoutedEventArgs e)
@@ -645,30 +690,6 @@ public partial class UtsConfigWindow : Window
     {
         foreach (var st in _vm.Stations) st.Enabled = false;
         ConfigStatusText.Text = Loc.T("Cfg.Status.StationsAllOff");
-    }
-
-    private void OnSequenceSelectAll(object sender, RoutedEventArgs e)
-    {
-        _vm.CheckAllCommand.Execute(null);
-        GroupsGrid.Items.Refresh();
-        SequenceGrid.Items.Refresh();
-        SyncAllGroupsCheckbox();
-    }
-
-    private void OnSequenceDefault(object sender, RoutedEventArgs e)
-    {
-        _vm.CheckDefaultCommand.Execute(null);
-        GroupsGrid.Items.Refresh();
-        SequenceGrid.Items.Refresh();
-        SyncAllGroupsCheckbox();
-    }
-
-    private void OnSequenceSelectNone(object sender, RoutedEventArgs e)
-    {
-        _vm.UncheckAllCommand.Execute(null);
-        GroupsGrid.Items.Refresh();
-        SequenceGrid.Items.Refresh();
-        SyncAllGroupsCheckbox();
     }
 
     private void OnBrowseTestConfigFile(object sender, RoutedEventArgs e)
@@ -822,17 +843,62 @@ public partial class UtsConfigWindow : Window
 
     private void OnUpdateApply(object sender, RoutedEventArgs e)
     {
+        if (!CanApplyPaths()) return;
         if (!TrySyncDiagFromUi(out var err))
         {
             MessageBox.Show(this, Loc.F("Cfg.Msg.DiagValidateFailed", err), Loc.T("Cfg.Msg.UpdateConfigTitle"), MessageBoxButton.OK, MessageBoxImage.Warning);
             return;
         }
         var conflicts = UpdateBindingStatusBadge();
-        if (!string.IsNullOrEmpty(_vm.ProjectPath))
-            _vm.TrySaveProject();
+        if (!SaveProjectOrRecover())
+        {
+            ConfigStatusText.Text = Loc.T("Cfg.Status.SaveFailedNotApplied");
+            return;
+        }
+        _restoreConfiguration = _vm.CaptureConfigurationRollback();
         var enabledCount = _vm.Stations.Count(s => s.Enabled);
         var conflictSuffix = conflicts.Count > 0 ? Loc.F("Cfg.Status.ConflictSuffix", conflicts.Count) : "";
-        ConfigStatusText.Text = Loc.F("Cfg.Status.Applied", enabledCount, _vm.SelectedProfile?.Diag.Transport ?? "DoIP", conflictSuffix);
+        ConfigStatusText.Text = Loc.F("Cfg.Status.Applied", enabledCount, _vm.SelectedProfile?.Diag.Transport ?? "DoIP", conflictSuffix)
+                                + (_vm.IsProjectDirty && !string.IsNullOrEmpty(_vm.ProjectPath) ? Loc.T("Cfg.Status.SessionOnlySuffix") : "");
+    }
+
+    /// <summary>
+    /// 有工程路径时保存工程。保存失败（只读、无权限、被占用等）时弹窗说明原因与文件路径，并让用户选择：
+    /// 是 = 另存为新工程文件；否 = 仅在本次运行中应用修改（不覆盖原文件）；取消 = 留在配置窗口。
+    /// 返回 true 表示可以继续（已保存、已另存或选择仅本次应用）。
+    /// </summary>
+    private bool SaveProjectOrRecover()
+    {
+        if (string.IsNullOrEmpty(_vm.ProjectPath)) return true;
+        if (_vm.TrySaveProject()) return true;
+        var originalPath = _vm.ProjectPath;
+        var path = _vm.LastSaveErrorPath.Length > 0 ? _vm.LastSaveErrorPath : originalPath;
+        var error = _vm.LastSaveError;
+        while (true)
+        {
+            var choice = MessageBox.Show(this,
+                Loc.F("Cfg.Msg.SaveProjectFailedBody", path, MainViewModel.DescribeSaveError(error)),
+                Loc.T("Cfg.Msg.SaveProjectFailedTitle"),
+                MessageBoxButton.YesNoCancel,
+                MessageBoxImage.Warning);
+            switch (choice)
+            {
+                case MessageBoxResult.Yes:
+                    if (_vm.SaveProjectAsWithDialog()) return true;
+                    // 取消另存对话框时 LastSaveError 为空，回到选择并沿用原失败原因；另存失败则带新原因重新提示
+                    if (_vm.LastSaveError is not null)
+                    {
+                        error = _vm.LastSaveError;
+                        path = _vm.LastSaveErrorPath;
+                    }
+                    continue;
+                case MessageBoxResult.No:
+                    _vm.NoteSessionOnlyApply(originalPath);
+                    return true;
+                default:
+                    return false;
+            }
+        }
     }
 
     private void OnOpenNiMaxWindow(object sender, RoutedEventArgs e)
@@ -848,6 +914,7 @@ public partial class UtsConfigWindow : Window
 
     private void OnSaveAndClose(object sender, RoutedEventArgs e)
     {
+        if (!CanApplyPaths()) return;
         var seqMissing = !_vm.HasLoadedScript || _vm.FunctionGroups.Count == 0;
         var seqUnchecked = !seqMissing && _vm.FunctionGroups.All(g => g.IsChecked == false);
         var pwrPath = PowerScriptPathBox.Text?.Trim() ?? "";
@@ -930,8 +997,9 @@ public partial class UtsConfigWindow : Window
                 MessageBoxImage.Warning);
             if (res != MessageBoxResult.Yes) return;
         }
-        if (!string.IsNullOrEmpty(_vm.ProjectPath) && !_vm.TrySaveProject())
+        if (!SaveProjectOrRecover())
             return;
+        _committed = true;
         CloseSafely(true);
     }
 
@@ -1187,10 +1255,12 @@ public partial class UtsConfigWindow : Window
         }
     }
 
-    internal void ExerciseConfigDemo(int tabIndex)
+    internal void ExerciseConfigDemo(int tabIndex, int projectSubTabIndex = -1)
     {
         if (tabIndex >= 0 && tabIndex < ConfigTabs.Items.Count)
             ConfigTabs.SelectedIndex = tabIndex;
+        if (projectSubTabIndex >= 0 && projectSubTabIndex < ProjectSubTabs.Items.Count)
+            ProjectSubTabs.SelectedIndex = projectSubTabIndex;
         RefreshFileBoxes();
         SyncAllGroupsCheckbox();
         SyncAllPowerStepsCheckbox();

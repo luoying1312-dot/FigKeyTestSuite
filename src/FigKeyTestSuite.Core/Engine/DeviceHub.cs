@@ -45,7 +45,7 @@ public sealed class DeviceHub : IAsyncDisposable
     private readonly LxiRsuClient _ownedRsu = new(simulated: true);
 
     public AgentClient Agent { get; } = new();
-    public UdsClient? Uds { get; private set; }
+    public UdsClient? Uds { get; internal set; }
     public IPowerSupply? PowerSupply { get; private set; }
     public ICurrentMeter? CurrentMeter { get; private set; }
     /// <summary>5U/4U LXI RSU 机箱与 LXI DIO/PWM/AI/AO 客户端。</summary>
@@ -202,6 +202,7 @@ public sealed class DeviceHub : IAsyncDisposable
         }
         UseSharedRsu(null);
         Rsu.Simulated = true;
+        LoadSimulatedMatrixConfig();
         StateChanged?.Invoke();
     }
 
@@ -248,7 +249,35 @@ public sealed class DeviceHub : IAsyncDisposable
             Rsu.Simulated = false;
             Rsu.ApplyBenchConfig(rsuCfg, Bench.FilePath);
         }
-        else Rsu.Simulated = true;
+        else
+        {
+            Rsu.Simulated = true;
+            LoadSimulatedMatrixConfig();
+        }
+    }
+
+    /// <summary>
+    /// 仿真 RSU 也按台架配置的 Configure.ini（rsu.matrixIniPath）加载矩阵信号，离线运行脚本时 Relay 步骤按同一份配置切换；
+    /// 没配置或读取失败时保留内置默认映射。
+    /// </summary>
+    private void LoadSimulatedMatrixConfig()
+    {
+        var bench = Bench;
+        var path = bench?.Rsu?.MatrixIniPath?.Trim();
+        if (bench is null || string.IsNullOrEmpty(path)) return;
+        try
+        {
+            if (!Path.IsPathRooted(path))
+            {
+                if (string.IsNullOrWhiteSpace(bench.FilePath)) return;
+                path = Path.Combine(Path.GetDirectoryName(Path.GetFullPath(bench.FilePath)) ?? "", path);
+            }
+            if (File.Exists(path)) Rsu.LoadMatrixMapFromIni(path);
+        }
+        catch (Exception ex) when (ex is IOException or InvalidDataException or UnauthorizedAccessException or ArgumentException)
+        {
+            System.Diagnostics.Trace.TraceWarning($"Simulated RSU kept the default matrix map: {ex.Message}");
+        }
     }
 
     /// <summary>按工程设置创建丰柯静态电流采集模块（经丰柯 CAN 卡，首次测量时才打开通道）。</summary>
@@ -464,6 +493,7 @@ public sealed class DeviceHub : IAsyncDisposable
     public void CloseLabViewResources()
     {
         Scripts.ScriptLabViewExecutor.ClearTsnActiveLogs(Station?.Index ?? 0);
+        Scripts.ScriptLabViewExecutor.ClearActiveLvdsCompareSpecs(Station?.Index ?? 0);
         CloseScriptLin();
         lock (_scriptSsh)
         {

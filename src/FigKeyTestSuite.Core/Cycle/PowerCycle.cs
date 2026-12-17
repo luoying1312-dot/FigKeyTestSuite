@@ -28,6 +28,11 @@ public sealed class PowerCyclePhase
     public double WaitSec { get; init; }
     /// <summary>是否在 Config Power Step 表中勾选执行。</summary>
     public bool Enabled { get; set; } = true;
+    /// <summary>
+    /// 进入阶段时是否按 <see cref="Voltage"/> 和 <see cref="Lines"/> 设置电源与供电线路。
+    /// false 时软件不动电源和继电器，上下电完全交给准备表和休眠表里的步骤（见 <see cref="IoWorkSleepPlan"/>）。
+    /// </summary>
+    public bool ApplySupply { get; init; } = true;
 
     public string LinesText => string.Join(" ", Lines.Select(kv => $"{kv.Key}={(kv.Value ? "ON" : "OFF")}"));
     public string WorkText => Work ? "ON" : "OFF";
@@ -51,6 +56,19 @@ public sealed class PowerCyclePlan
     public List<string> Warnings { get; } = new();
     /// <summary>工作表实际声明的供电线路（例如 2 路 VBAT 台架只有 ACC、IG1、VBAT1、VBAT2）。</summary>
     public IReadOnlyList<string> DeclaredLines { get; init; } = Bench.BenchConfig.SupplyLines;
+
+    /// <summary>
+    /// 开始时按切换信号的当前状态进入：第一轮的第一个阶段与信号不一致时（如 IO 模式开始时读到休眠），
+    /// 先插入一个与信号一致的阶段，在它的进入步骤之前执行一遍准备步骤（Initial），之后再按信号正常切换。
+    /// false 时（循环表）第一阶段等信号进入它的状态才开始。
+    /// </summary>
+    public bool EnterSignalStateAtStart { get; init; }
+
+    /// <summary>
+    /// 数据文件 Seq. No. 列按阶段计次（与 LabVIEW LOOP 一致）：工作阶段为第几遍测试序列，休眠阶段为第几次静态电流测量，
+    /// 准备步骤和休眠进入步骤记为 1，每个阶段（包括每次唤醒）从 1 重新开始。false 时写轮次。
+    /// </summary>
+    public bool CountPassesPerPhase { get; init; }
 
     public IEnumerable<PowerCyclePhase> AllPhases => Groups.SelectMany(g => g.Phases);
 

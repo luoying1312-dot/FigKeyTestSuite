@@ -127,10 +127,12 @@ public static partial class LvdsImageStore
         return found.Select(k => new LvdsChannelInfo(k.Card, k.Channel, names is not null && names.TryGetValue(k, out var n) ? n : "")).ToList();
     }
 
-    /// <summary>某工位某通道最新的一张图片；没有则返回 null。</summary>
-    public static LvdsImageInfo? Latest(int stationIndex, int cardIndex, int channel)
+    /// <summary>某工位某通道最新的一张图片；若指定 <paramref name="since"/>，仅返回该时间及之后生成的图片，没有则返回 null。</summary>
+    public static LvdsImageInfo? Latest(int stationIndex, int cardIndex, int channel, DateTime? since = null) =>
+        LatestInDirectory(ChannelDirectory(stationIndex, cardIndex, channel), since);
+
+    internal static LvdsImageInfo? LatestInDirectory(string dir, DateTime? since = null)
     {
-        var dir = ChannelDirectory(stationIndex, cardIndex, channel);
         try
         {
             if (!Directory.Exists(dir)) return null;
@@ -140,6 +142,7 @@ public static partial class LvdsImageStore
                 var m = ImageFileRegex().Match(System.IO.Path.GetFileName(file));
                 if (!m.Success) continue;
                 var time = ParseTimestamp(m.Groups["ts"].Value) ?? File.GetLastWriteTime(file);
+                if (since is { } minTime && time < minTime) continue;
                 if (best is null || time > best.Time)
                     best = new LvdsImageInfo(file, m.Groups["kind"].Value.ToUpperInvariant(), time);
             }

@@ -59,6 +59,18 @@ public sealed class DmcManualConfig
 
     private static readonly ConcurrentDictionary<string, object> PortLocks = new(StringComparer.OrdinalIgnoreCase);
     private static object AcquirePortLock(string port) => PortLocks.GetOrAdd(port, _ => new object());
+    private readonly ConcurrentDictionary<int, (string Name, long TickMs)> _verifiedCanRelays = new();
+
+    /// <summary>
+    /// 本工位近期是否刚切通并回读确认了指定总线上的 CAN 继电器（如 CAN-R004 ICAN-T 后紧接 CAN-R005 ICAN）。
+    /// 命中时免去再次抢占共享 COM20 串口锁回读，避免并发排队推迟发帧撞上切继电器后的短暂总线断流窗。
+    /// </summary>
+    public bool HasRecentCanRelay(string name, int bus, int maxAgeMs = 10_000) =>
+        _verifiedCanRelays.TryGetValue(bus, out var state) &&
+        state.Name.Equals(name, StringComparison.OrdinalIgnoreCase) &&
+        Environment.TickCount64 - state.TickMs <= maxAgeMs;
+
+    internal void ClearVerifiedCanRelays() => _verifiedCanRelays.Clear();
 
     /// <summary>
     /// IO 信号测试完成及进入休眠前的安全空闲状态：
@@ -161,6 +173,7 @@ public sealed class DmcManualConfig
 
     public (bool Kl30, bool Ignition) OperateRelays(string? signal, bool high, CancellationToken ct)
     {
+        if (signal == "RESET") ClearVerifiedCanRelays();
         if (Kl30Channel is < 1 or > 48 || IgnitionChannel is < 1 or > 48 || Kl30Channel == IgnitionChannel)
             throw new InvalidOperationException("Invalid DMC manual relay mapping.");
         return UseRelayBoard(ct, (read, send) => OperateRelays(signal, high, ct, read, send));
@@ -169,6 +182,7 @@ public sealed class DmcManualConfig
     internal (bool Kl30, bool Ignition) OperateRelays(string? signal, bool high, CancellationToken ct,
         Func<string> readOutputs, Func<string, string> sendCommand)
     {
+        if (signal == "RESET") ClearVerifiedCanRelays();
         var outputs = readOutputs();
         void SetOutput(int channel, bool on) =>
             outputs = SetRelayOutput(channel, on, outputs, ct, readOutputs, sendCommand);
@@ -193,14 +207,19 @@ public sealed class DmcManualConfig
         return (outputs[Kl30Channel - 1] == '1', outputs[IgnitionChannel - 1] == '1');
     }
 
-    public bool OperateCanRelay(string name, bool? high, CancellationToken ct, Action<int, bool>? remember = null) =>
-        UseRelayBoard(ct, (read, send) => OperateCanRelay(name, high, ct, read, send, remember));
+    public bool OperateCanRelay(string name, bool? high, CancellationToken ct, Action<int, bool>? remember = null)
+    {
+        if (CanRelays.TryGetValue(name, out var route)) _verifiedCanRelays.TryRemove(route.Bus, out _);
+        return UseRelayBoard(ct, (read, send) => OperateCanRelay(name, high, ct, read, send, remember));
+    }
 
     internal bool OperateCanRelay(string name, bool? high, CancellationToken ct,
         Func<string> readOutputs, Func<string, string> sendCommand, Action<int, bool>? remember = null)
     {
         if (!CanRelays.TryGetValue(name, out var route))
             throw new InvalidOperationException($"No verified {name} relay address for the selected module.");
+        // 先失效再读写。切换中途异常时，旧通道可能已经断开。
+        _verifiedCanRelays.TryRemove(route.Bus, out _);
         var channels = CanRelays.Values.Where(relay => relay.Bus == route.Bus).Select(relay => relay.Channel).ToArray();
         if (channels.Any(channel => channel is < 1 or > 48 || channel == Kl30Channel || channel == IgnitionChannel) ||
             channels.Distinct().Count() != channels.Length)
@@ -208,7 +227,12 @@ public sealed class DmcManualConfig
 
         var outputs = readOutputs();
         if (high is null)
-            return outputs[route.Channel - 1] == '1' && channels.Count(channel => outputs[channel - 1] == '1') == 1;
+        {
+            var ok = outputs[route.Channel - 1] == '1' && channels.Count(channel => outputs[channel - 1] == '1') == 1;
+            if (ok) _verifiedCanRelays[route.Bus] = (name, Environment.TickCount64);
+            else _verifiedCanRelays.TryRemove(route.Bus, out _);
+            return ok;
+        }
 
         var active = channels.Count(channel => outputs[channel - 1] == '1');
         if (high.Value && active > 1)
@@ -224,7 +248,14 @@ public sealed class DmcManualConfig
         }
         remember?.Invoke(route.Channel, outputs[route.Channel - 1] == '1');
         outputs = SetRelayOutput(route.Channel, high.Value, outputs, ct, readOutputs, sendCommand);
-        return outputs[route.Channel - 1] == '1';
+        var isOn = outputs[route.Channel - 1] == '1';
+        if (high.Value && isOn)
+        {
+            if (channels.Count(channel => outputs[channel - 1] == '1') != 1)
+                throw new InvalidOperationException($"CAN{route.Bus} relay selection is ambiguous after switching.");
+            _verifiedCanRelays[route.Bus] = (name, Environment.TickCount64);
+        }
+        return isOn;
     }
 
     public bool OperateNamedRelays(IReadOnlyList<(string Name, bool High)> ops, CancellationToken ct) =>
@@ -244,6 +275,8 @@ public sealed class DmcManualConfig
             resolved.Add((channel, high));
         }
 
+        foreach (var route in CanRelays.Values)
+            if (resolved.Any(op => op.Channel == route.Channel)) _verifiedCanRelays.TryRemove(route.Bus, out _);
         var outputs = readOutputs();
         foreach (var (channel, high) in resolved)
             outputs = SetRelayOutput(channel, high, outputs, ct, readOutputs, sendCommand);
@@ -308,6 +341,7 @@ public sealed class DmcManualConfig
     public void RestoreCanRelays(IReadOnlyDictionary<int, bool> original, CancellationToken ct) =>
         UseRelayBoard(ct, (read, send) =>
         {
+            ClearVerifiedCanRelays();
             var outputs = read();
             foreach (var (channel, on) in original.OrderBy(pair => pair.Value))
                 outputs = SetRelayOutput(channel, on, outputs, ct, read, send);

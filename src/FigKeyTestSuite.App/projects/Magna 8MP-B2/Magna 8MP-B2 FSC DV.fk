@@ -1,0 +1,45 @@
+{
+  "name": "Magna 8MP-B2 FSC DV",
+  "productId": "ProductA",
+  "testKind": "DV",
+  "scriptPath": "Magna_8MP-B2_FSC_DV_v1.0.xlsx",
+  "stations": [
+    {
+      "index": 0,
+      "name": "DUT1",
+      "enabled": true
+    },
+    {
+      "index": 1,
+      "name": "DUT2",
+      "enabled": false
+    },
+    {
+      "index": 2,
+      "name": "DUT3",
+      "enabled": false
+    },
+    {
+      "index": 3,
+      "name": "DUT4",
+      "enabled": false
+    },
+    {
+      "index": 4,
+      "name": "DUT5",
+      "enabled": false
+    },
+    {
+      "index": 5,
+      "name": "DUT6",
+      "enabled": false
+    }
+  ],
+  "useSimulation": true,
+  "tooling": {
+    "currentTool": "SCPI"
+  },
+  "exportStationReports": true,
+  "reportPdf": true,
+  "reportExcel": true
+}

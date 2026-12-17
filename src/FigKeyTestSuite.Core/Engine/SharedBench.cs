@@ -117,6 +117,46 @@ public sealed class SharedBenchCoordinator
             await instrument.CloseAsync().ConfigureAwait(false);
     }
 
+    /// <summary>
+    /// 为 TestGroup Sequence = S 的分组预计算整组统一的锁类别：
+    /// 只要该组内任意非 Power 步骤需要 CmwRf（或 DsgRf），整组所有非 Power 步骤都统一使用同一把锁，
+    /// 避免自定义组名下在 VS_* / RF-T 与 UDS / Wait / 跳过步之间中途换锁导致其他工位插队。
+    /// </summary>
+    internal static IReadOnlyDictionary<string, SharedInstrumentLockKind> ResolveSerialGroupLocks(
+        IEnumerable<TestItemDefinition> items)
+    {
+        var map = new Dictionary<string, SharedInstrumentLockKind>(StringComparer.OrdinalIgnoreCase);
+        foreach (var item in items)
+        {
+            if (string.IsNullOrWhiteSpace(item.Group) || IsSharedPowerStep(item)) continue;
+            if (!item.Params.GetString(ScriptFormat.GroupSequenceParam).Equals("S", StringComparison.OrdinalIgnoreCase))
+                continue;
+            var kind = GetGroupLockKind(item);
+            if (kind == SharedInstrumentLockKind.None) continue;
+            if (!map.TryGetValue(item.Group, out var existing) || (int)kind < (int)existing)
+                map[item.Group] = kind;
+        }
+        return map;
+    }
+
+    /// <summary>结合整组预计算结果判定当前步骤在多工位并行时所属的共享仪器独占分组。</summary>
+    internal static SharedInstrumentLockKind GetGroupLockKind(
+        TestItemDefinition item,
+        IReadOnlyDictionary<string, SharedInstrumentLockKind>? serialGroupLocks)
+    {
+        var kind = GetGroupLockKind(item);
+        if (serialGroupLocks is not null &&
+            !IsSharedPowerStep(item) &&
+            !string.IsNullOrWhiteSpace(item.Group) &&
+            item.Params.GetString(ScriptFormat.GroupSequenceParam).Equals("S", StringComparison.OrdinalIgnoreCase) &&
+            serialGroupLocks.TryGetValue(item.Group, out var groupKind) &&
+            groupKind != SharedInstrumentLockKind.None)
+        {
+            return groupKind;
+        }
+        return kind;
+    }
+
     /// <summary>判定某测试步骤在多工位并行时所属的共享仪器独占分组。</summary>
     internal static SharedInstrumentLockKind GetGroupLockKind(TestItemDefinition item)
     {
@@ -142,7 +182,7 @@ public sealed class SharedBenchCoordinator
         return (SharedInstrumentLockKind)Math.Min((int)named, (int)step);
     }
 
-    private static bool IsSharedPowerStep(TestItemDefinition item) =>
+    internal static bool IsSharedPowerStep(TestItemDefinition item) =>
         item.Executor == ScriptFormat.LabViewExecutor &&
         item.Params.GetString("lv_type").Trim().Equals("Power", StringComparison.OrdinalIgnoreCase);
 
@@ -272,7 +312,7 @@ public sealed class SharedBenchCoordinator
         }
     }
 
-    /// <summary>工位可能已取消等待，但共享仪器已启动的操作仍须完成并恢复电压。</summary>
+    /// <summary>等待所有已启动的操作收尾。调压超差且回退成功的结果由 Power 步骤记录，避免重复报成关断失败。</summary>
     internal Task WaitForOperationsAsync()
     {
         List<Task> tasks;
@@ -287,10 +327,16 @@ public sealed class SharedBenchCoordinator
             }
             foreach (var round in _voltageRounds.Values)
             {
-                if (round.Started) tasks.Add(round.Tcs.Task);
+                if (round.Started) tasks.Add(WaitForVoltageCleanupAsync(round.Tcs.Task));
             }
         }
         return tasks.Count == 0 ? Task.CompletedTask : Task.WhenAll(tasks);
+    }
+
+    private static async Task WaitForVoltageCleanupAsync(Task operation)
+    {
+        try { await operation.ConfigureAwait(false); }
+        catch (VoltageNotSettledException) { /* 仅限已成功回退的超差，回退失败抛 AggregateException。 */ }
     }
 
     /// <summary>工位结束（完成 / 中止 / 失败 / 暂停调试）：不再等待它参与电流扫描。</summary>
@@ -477,9 +523,14 @@ public sealed class SharedBenchCoordinator
             // 只要仍在运行的参与工位都已经到达或越过了该轮次，就可以启动该轮次扫描
             if (!_participants.All(p => round.Arrived.Contains(p) || _stationSweepRound.GetValueOrDefault(p) > roundIndex)) continue;
             round.Started = true;
+            var runToken = _runCancellation;
             _ = Task.Run(async () =>
             {
-                try { round.Tcs.TrySetResult(await DoSweepAsync(round, powered).ConfigureAwait(false)); }
+                try { round.Tcs.TrySetResult(await DoSweepAsync(round, powered, runToken).ConfigureAwait(false)); }
+                catch (OperationCanceledException) when (runToken.IsCancellationRequested)
+                {
+                    round.Tcs.TrySetCanceled(runToken);
+                }
                 catch (Exception e)
                 {
                     // 用序列重载，避免 TrySetException(Exception) 把 AggregateException 拆成内层后只传播测量异常。
@@ -489,9 +540,10 @@ public sealed class SharedBenchCoordinator
         }
     }
 
-    private async Task<CurrentSweepResult> DoSweepAsync(SweepRoundState round, int poweredStations)
+    private async Task<CurrentSweepResult> DoSweepAsync(SweepRoundState round, int poweredStations, CancellationToken runToken)
     {
-        using var _ = await AcquireSharedPowerLockAsync(-1, CancellationToken.None).ConfigureAwait(false);
+        using var _ = await AcquireSharedPowerLockAsync(-1, runToken).ConfigureAwait(false);
+        runToken.ThrowIfCancellationRequested();
         var result = new Dictionary<double, double>();
         var channels = _meter is IChannelCurrentMeter ? new Dictionary<double, IReadOnlyList<double>>() : null;
         Log?.Invoke($"Shared power supply: starting current sweep ({string.Join(" / ", round.Voltages.Select(v => $"{v:0.#} V"))}) with {poweredStations} stations powered");
@@ -500,19 +552,21 @@ public sealed class SharedBenchCoordinator
         {
             foreach (var voltage in round.Voltages)
             {
+                runToken.ThrowIfCancellationRequested();
                 if (_psu is not null)
                 {
-                    await _psu.SetVoltageAsync(voltage).ConfigureAwait(false);
-                    await Task.Delay(round.SettleMs).ConfigureAwait(false);
+                    await _psu.SetVoltageAsync(voltage, runToken).ConfigureAwait(false);
+                    await Task.Delay(round.SettleMs, runToken).ConfigureAwait(false);
                 }
+                runToken.ThrowIfCancellationRequested();
                 if (_meter is IChannelCurrentMeter multi)
                 {
                     // 分路采集：每个工位一路，总电流取各有效通道之和
-                    var values = await multi.MeasureChannelsmAAsync().ConfigureAwait(false);
+                    var values = await multi.MeasureChannelsmAAsync(runToken).ConfigureAwait(false);
                     channels![voltage] = values;
                     result[voltage] = values.Where(v => !double.IsNaN(v)).Sum();
                 }
-                else result[voltage] = await _meter!.MeasureCurrentmAAsync().ConfigureAwait(false);
+                else result[voltage] = await _meter!.MeasureCurrentmAAsync(runToken).ConfigureAwait(false);
             }
         }
         catch (Exception ex)
@@ -524,7 +578,8 @@ public sealed class SharedBenchCoordinator
         {
             try
             {
-                await _psu.SetVoltageAsync(round.RestoreVoltage).ConfigureAwait(false);
+                // 即使中止也要完成原有的恢复操作，不继续扫描其他档位。
+                await _psu.SetVoltageAsync(round.RestoreVoltage, CancellationToken.None).ConfigureAwait(false);
             }
             catch (Exception restoreEx)
             {
@@ -548,8 +603,8 @@ public sealed class SharedBenchCoordinator
 
     private sealed class VoltageRoundState
     {
-        public TaskCompletionSource Tcs { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
-        public HashSet<int> Arrived { get; } = new();
+        public TaskCompletionSource<double?> Tcs { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public Dictionary<int, CancellationToken> Arrived { get; } = new();
         public double Voltage { get; init; }
         public bool Started { get; set; }
     }
@@ -563,10 +618,13 @@ public sealed class SharedBenchCoordinator
     /// 避免先到的工位把正在做射频等测试的其他工位降压，也避免不同工位的 8 V / 14 V 交错。
     /// 没有登记并行运行时（单工位调试）直接调压。
     /// </summary>
-    public async Task SetSharedVoltageAsync(int station, double voltage, CancellationToken ct)
+    public Task SetSharedVoltageAsync(int station, double voltage, CancellationToken ct) =>
+        SetVoltageAndReadBackAsync(station, voltage, ct);
+
+    internal async Task<double?> SetVoltageAndReadBackAsync(int station, double voltage, CancellationToken ct)
     {
         if (_psu is null) throw new TestSetupException("Configure a programmable power supply to set its voltage.");
-        Task? task = null;
+        Task<double?>? task = null;
         var roundIndex = 0;
         VoltageRoundState? round = null;
         var runCt = CancellationToken.None;
@@ -588,7 +646,7 @@ public sealed class SharedBenchCoordinator
                 {
                     Log?.Invoke($"Shared power supply: station {station + 1} requested {voltage:0.###} V, but this synchronized step was opened at {round.Voltage:0.###} V; using {round.Voltage:0.###} V");
                 }
-                round.Arrived.Add(station);
+                round.Arrived[station] = ct;
                 if (round.Arrived.Count < _participants.Count)
                     Log?.Invoke($"Shared power supply: station {station + 1} waiting for the other stations before setting {round.Voltage:0.###} V ({round.Arrived.Count}/{_participants.Count} arrived)");
                 task = round.Tcs.Task;
@@ -599,12 +657,7 @@ public sealed class SharedBenchCoordinator
         if (task is null || round is null)
         {
             // 单工位 / 未登记并行运行：直接调压
-            using (await AcquireSharedPowerLockAsync(-1, ct).ConfigureAwait(false))
-            {
-                await _psu.SetVoltageAsync(voltage, ct).ConfigureAwait(false);
-                await TurnOutputOnAfterVoltageAsync(voltage, ct).ConfigureAwait(false);
-            }
-            return;
+            return await ApplyVoltageAsync(voltage, ct).ConfigureAwait(false);
         }
 
         using var linkedCts = runCt.CanBeCanceled && runCt != ct
@@ -613,7 +666,7 @@ public sealed class SharedBenchCoordinator
         var waitCt = linkedCts?.Token ?? ct;
         try
         {
-            await task.WaitAsync(waitCt).ConfigureAwait(false);
+            return await task.WaitAsync(waitCt).ConfigureAwait(false);
         }
         catch (OperationCanceledException) when (waitCt.IsCancellationRequested)
         {
@@ -750,16 +803,31 @@ public sealed class SharedBenchCoordinator
     }
 
     /// <summary>
-    /// 脚本 Power 步骤设好电压后打开电源输出。
+    /// 脚本 Power 步骤独占电源直至回读完成，异常时在释放锁前回退。
     /// 循环模式由 CycleRunner 在第一阶段打开输出；按轮次运行（未加载电源脚本）时没有别的地方开输出，
     /// 以前只设电压不开输出，6 块板都没上电，DoCAN / CANFD 全部无响应、电流 0 A。
-    /// 输出已经打开时再发一次 OUTP ON 不改变状态。调用方需持有共享电源锁。
+    /// 输出已经打开时再发一次 OUTP ON 不改变状态。
     /// </summary>
-    private async Task TurnOutputOnAfterVoltageAsync(double voltage, CancellationToken ct)
+    private async Task<double?> ApplyVoltageAsync(double voltage, CancellationToken ct)
     {
-        await _psu!.SetOutputAsync(true, ct).ConfigureAwait(false);
-        Interlocked.Increment(ref _powerCycleCount);
-        Log?.Invoke($"Shared power supply: output ON at {voltage:0.###} V");
+        using var powerLock = await AcquireSharedPowerLockAsync(-1, ct).ConfigureAwait(false);
+        ct.ThrowIfCancellationRequested();
+        await _psu!.SetVoltageAsync(voltage, ct).ConfigureAwait(false);
+        ct.ThrowIfCancellationRequested();
+        try
+        {
+            await _psu.SetOutputAsync(true, ct).ConfigureAwait(false);
+            Interlocked.Increment(ref _powerCycleCount);
+            Log?.Invoke($"Shared power supply: output ON at {voltage:0.###} V");
+            var measured = await WaitForVoltageSettledAsync(voltage, ct).ConfigureAwait(false);
+            ct.ThrowIfCancellationRequested();
+            return measured;
+        }
+        catch (Exception error)
+        {
+            await RollbackOutputOffOrThrowAsync(error).ConfigureAwait(false);
+            throw;
+        }
     }
 
     /// <summary>调用方需持有 _sync。</summary>
@@ -769,22 +837,55 @@ public sealed class SharedBenchCoordinator
         foreach (var (roundIndex, round) in _voltageRounds.OrderBy(kv => kv.Key))
         {
             if (round.Started || round.Arrived.Count == 0) continue;
-            if (!_participants.All(p => round.Arrived.Contains(p) || _stationVoltageRound.GetValueOrDefault(p) > roundIndex)) continue;
+            if (!_participants.All(p => round.Arrived.ContainsKey(p) || _stationVoltageRound.GetValueOrDefault(p) > roundIndex)) continue;
             round.Started = true;
+            // 单步可能先于整批超时，不能让已经无人等待的调压任务稍后再次送电。
+            var operation = CancellationTokenSource.CreateLinkedTokenSource(round.Arrived.Values.Append(_runCancellation).ToArray());
             _ = Task.Run(async () =>
             {
+                using var lifetime = operation;
+                var runToken = operation.Token;
                 try
                 {
-                    using (await AcquireSharedPowerLockAsync(-1, CancellationToken.None).ConfigureAwait(false))
-                    {
-                        Log?.Invoke($"Shared power supply: all running stations arrived, setting {round.Voltage:0.###} V");
-                        await _psu!.SetVoltageAsync(round.Voltage, CancellationToken.None).ConfigureAwait(false);
-                        await TurnOutputOnAfterVoltageAsync(round.Voltage, CancellationToken.None).ConfigureAwait(false);
-                    }
-                    round.Tcs.TrySetResult();
+                    Log?.Invoke($"Shared power supply: all running stations arrived, setting {round.Voltage:0.###} V");
+                    round.Tcs.TrySetResult(await ApplyVoltageAsync(round.Voltage, runToken).ConfigureAwait(false));
                 }
-                catch (Exception e) { round.Tcs.TrySetException(e); }
+                catch (OperationCanceledException) when (runToken.IsCancellationRequested) { round.Tcs.TrySetCanceled(runToken); }
+                catch (Exception e) { round.Tcs.TrySetException([e]); }
             });
         }
     }
+
+    internal const double SettleToleranceV = 0.35;
+
+    /// <summary>仅在没有回读能力时返回 null。已经有读数但未稳定、通信失败时必须报错。</summary>
+    internal async Task<double?> WaitForVoltageSettledAsync(double targetVoltage, CancellationToken ct, double toleranceV = SettleToleranceV, int maxAttempts = 15, int pollIntervalMs = 200)
+    {
+        if (_psu is null) return null;
+        double? lastMeasured = null;
+        for (var attempt = 1; attempt <= Math.Max(1, maxAttempts); attempt++)
+        {
+            ct.ThrowIfCancellationRequested();
+            lastMeasured = await _psu.MeasureOutputVoltageAsync(ct).ConfigureAwait(false);
+            ct.ThrowIfCancellationRequested();
+            if (lastMeasured is null && attempt == 1) return null;
+            if (lastMeasured is null || !double.IsFinite(lastMeasured.Value))
+                throw new InvalidDataException($"Invalid voltage readback while settling to {targetVoltage:0.###} V.");
+            if (Math.Abs(lastMeasured.Value - targetVoltage) <= toleranceV)
+            {
+                Log?.Invoke($"Shared power supply: output settled at {lastMeasured.Value:0.###} V (target {targetVoltage:0.###} V)");
+                return lastMeasured;
+            }
+            if (attempt < maxAttempts)
+                await Task.Delay(pollIntervalMs, ct).ConfigureAwait(false);
+        }
+        throw new VoltageNotSettledException(targetVoltage, lastMeasured!.Value, toleranceV, maxAttempts);
+    }
+}
+
+internal sealed class VoltageNotSettledException(double target, double measured, double tolerance, int attempts)
+    : TimeoutException($"Measured {measured:0.###} V after {attempts} readings, target {target:0.###} V ± {tolerance:0.###} V.")
+{
+    public double Measured { get; } = measured;
+    public double Tolerance { get; } = tolerance;
 }

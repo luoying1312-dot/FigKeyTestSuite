@@ -107,6 +107,17 @@ public sealed class UtsBenchConfig
     public string CoolingResPort { get; set; } = "COM13";
     public string DioPort { get; set; } = "COM20";
     public string PlcPort { get; set; } = "COM30";
+
+    // 测试/休眠切换输入（中盛 RS485 IO 模块，Modbus RTU FC02 读离散输入）：由外部给出的一路 DI 决定循环测试何时测试、何时休眠，所有工位共用
+    /// <summary>启用后循环测试按 DI 电平切换测试/休眠阶段；禁用时按循环表定时切换，且完全不打开串口。</summary>
+    public bool SleepIoEnabled { get; set; }
+    public string SleepIoPort { get; set; } = "COM30";
+    public int SleepIoBaudRate { get; set; } = 9600;
+    public int SleepIoSlaveId { get; set; } = 1;
+    /// <summary>离散输入地址，从 0 起（0 = DI1）。</summary>
+    public int SleepIoInputAddress { get; set; }
+    /// <summary>true：DI 高电平 = 测试、低电平 = 休眠；false 反之。</summary>
+    public bool SleepIoWorkWhenHigh { get; set; } = true;
     public string PowerIt6726C { get; set; } = "Power";
     public string Dsg815Name { get; set; } = "DSG815";
     public string Cmw100Name { get; set; } = "CMW100";
@@ -121,8 +132,10 @@ public sealed class UtsBenchConfig
     public string Eth2SwitchIp { get; set; } = "192.168.246.202";
     public string Eth3SwitchIp { get; set; } = "10.0.0.202";
     public string Eth4SwitchIp { get; set; } = "10.0.0.101";
-    public List<string> TxIpEndP7 { get; set; } = new() { "231", "232", "233", "234", "235", "236" };
-    public List<string> TxIpEndP8 { get; set; } = new() { "241", "242", "243", "244", "245", "246" };
+    public List<string> TxIpEndP7 { get; set; } = Enumerable.Range(231, 6).Select(n => Comm.StationNicIps.DutSubnetPrefix + n).ToList();
+    public List<string> TxIpEndP8 { get; set; } = Enumerable.Range(241, 6).Select(n => Comm.StationNicIps.DutSubnetPrefix + n).ToList();
+    /// <summary>「高级参数」页：原先写死的重试/等待、IO、以太网、屏幕采集参数。</summary>
+    public RuntimeTuning Tuning { get; set; } = new();
     public string LvdsStartIp { get; set; } = "192.168.245.11";
     public string LvdsPcIp { get; set; } = "192.168.245.99";
     public string PingIpEnd { get; set; } = "192.168.245.100";
@@ -237,8 +250,9 @@ public sealed class UtsBenchConfig
         EnsureNiMaxInstruments();
         EnsureStationBindings();
         EnsureFixedStringList(DutInfos ??= new List<string>(), TestProject.StationCount, _ => "");
-        EnsureFixedStringList(TxIpEndP7 ??= new List<string>(), TestProject.StationCount, i => (231 + i).ToString());
-        EnsureFixedStringList(TxIpEndP8 ??= new List<string>(), TestProject.StationCount, i => (241 + i).ToString());
+        EnsureFixedStringList(TxIpEndP7 ??= new List<string>(), TestProject.StationCount, i => Comm.StationNicIps.DutSubnetPrefix + (231 + i));
+        EnsureFixedStringList(TxIpEndP8 ??= new List<string>(), TestProject.StationCount, i => Comm.StationNicIps.DutSubnetPrefix + (241 + i));
+        (Tuning ??= new RuntimeTuning()).Normalize();
 
         UdsChannels ??= new List<UdsChannelConfig>();
         var defaults = CreateDefaultUdsChannels();

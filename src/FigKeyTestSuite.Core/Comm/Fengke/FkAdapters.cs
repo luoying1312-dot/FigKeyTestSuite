@@ -28,6 +28,7 @@ public sealed class FkVciCanAdapter : ICanAdapter
         public readonly int Channel;
         public readonly (bool Fd, int Bitrate, int DataBitrate) Config;
         public readonly List<FkVciCanAdapter> Subscribers = new();
+        public volatile FkVciCanAdapter[] SubscriberSnapshot = Array.Empty<FkVciCanAdapter>();
         public readonly ManualResetEventSlim ReaderReady = new(false);
         public Thread? Reader;
         public volatile bool Running = true;
@@ -141,6 +142,7 @@ public sealed class FkVciCanAdapter : ICanAdapter
                         $"requested: fd={requestedConfig.Fd}, bitrate={requestedConfig.Bitrate}, data={requestedConfig.DataBitrate}).");
                 }
                 existing.Subscribers.Add(this);
+                existing.SubscriberSnapshot = existing.Subscribers.ToArray();
                 hub = existing;
             }
             else
@@ -156,6 +158,7 @@ public sealed class FkVciCanAdapter : ICanAdapter
                 FkNative.VciClearCan(device, channel);
                 hub = new ChannelHub(device, channel, requestedConfig);
                 hub.Subscribers.Add(this);
+                hub.SubscriberSnapshot = hub.Subscribers.ToArray();
                 ChannelHubs[key] = hub;
                 hub.Reader = new Thread(() => ReadLoop(hub)) { IsBackground = true, Name = $"FKVCI-{device}-{channel}" };
                 hub.Reader.Start();
@@ -249,8 +252,7 @@ public sealed class FkVciCanAdapter : ICanAdapter
                     var data = ((ReadOnlySpan<byte>)m.Data)[..length].ToArray();
                     var fd = (m.Flag & FkNative.VciFlagFd) != 0;
                     var frame = new CanFrame(m.CanId, data, (m.Flag & FkNative.VciFlagExtended) != 0, fd, (m.Flag & FkNative.VciFlagBrs) != 0);
-                    FkVciCanAdapter[] subscribers;
-                    lock (DeviceSync) subscribers = hub.Subscribers.ToArray();
+                    var subscribers = hub.SubscriberSnapshot;
                     foreach (var sub in subscribers)
                         sub.DispatchFrame(frame);
                 }
@@ -311,6 +313,12 @@ public sealed class FkVciCanAdapter : ICanAdapter
 
     public int DeviceIndex => _device;
     public int ChannelIndex => _channel;
+
+    /// <summary>本进程当前打开着的 FKVCI 设备索引（任一 CAN / LIN 通道在用）。</summary>
+    public static int[] OpenDevices()
+    {
+        lock (DeviceSync) return DeviceUsers.Keys.OrderBy(d => d).ToArray();
+    }
 
     /// <summary>扫描当前在线的丰柯 VCI 设备索引列表（0..15）。</summary>
     public static int[] ScanDevices(uint timeoutMs = 500)
@@ -440,6 +448,7 @@ public sealed class FkVciCanAdapter : ICanAdapter
             if (hub is not null)
             {
                 hub.Subscribers.Remove(this);
+                hub.SubscriberSnapshot = hub.Subscribers.ToArray();
                 if (hub.Subscribers.Count == 0)
                 {
                     isLastSubscriber = true;

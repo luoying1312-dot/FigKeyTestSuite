@@ -323,6 +323,32 @@ public sealed class ModelTests
     }
 
     [Fact]
+    public void SaveProject_on_read_only_file_reports_read_only_and_keeps_original()
+    {
+        var dir = Path.Combine(Path.GetTempPath(), "figkey-ro-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(dir);
+        var file = Path.Combine(dir, "locked" + ConfigStore.ProjectExtension);
+        try
+        {
+            ConfigStore.SaveProject(new TestProject { ProductId = ProfileFactory.ProductA }, file);
+            var original = File.ReadAllText(file);
+            File.SetAttributes(file, File.GetAttributes(file) | FileAttributes.ReadOnly);
+
+            var ex = Assert.Throws<ReadOnlyFileException>(() =>
+                ConfigStore.SaveProject(new TestProject { ProductId = ProfileFactory.ProductB }, file));
+            Assert.IsAssignableFrom<UnauthorizedAccessException>(ex);
+            Assert.Equal(Path.GetFullPath(file), ex.FilePath);
+            Assert.Equal(original, File.ReadAllText(file));
+            Assert.Empty(Directory.GetFiles(dir, "*.tmp"));
+        }
+        finally
+        {
+            if (File.Exists(file)) File.SetAttributes(file, FileAttributes.Normal);
+            Directory.Delete(dir, true);
+        }
+    }
+
+    [Fact]
     public void Param_helpers_parse_hex_and_paths()
     {
         var p = new JsonObject { ["rid"] = "0x0A42", ["n"] = 5, ["f"] = 2.5, ["flag"] = true, ["nested"] = new JsonObject { ["x"] = 7 } };

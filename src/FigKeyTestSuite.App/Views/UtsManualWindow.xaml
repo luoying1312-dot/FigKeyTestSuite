@@ -110,13 +110,19 @@
                 <TextBlock Text="{loc:Tr Manual.Title}" FontSize="20" FontWeight="SemiBold"
                            Foreground="{StaticResource AccentBrush}"
                            HorizontalAlignment="Center" VerticalAlignment="Center" />
+                <Border x:Name="SimulationBadge" HorizontalAlignment="Right" VerticalAlignment="Center"
+                        Visibility="{Binding ShowSimulationBadge, Converter={StaticResource BoolVisible}}"
+                        Background="{StaticResource FailBrush}" CornerRadius="3" Padding="8,3"
+                        ToolTip="{loc:Tr Sim.BadgeTip}">
+                    <TextBlock Text="{loc:Tr Sim.Badge}" Foreground="White" FontWeight="Bold" />
+                </Border>
             </Grid>
 
             <Grid Grid.Row="1">
                 <Grid.ColumnDefinitions>
-                    <ColumnDefinition Width="560" MinWidth="470" />
+                    <ColumnDefinition Width="46*" MinWidth="470" MaxWidth="560" />
                     <ColumnDefinition Width="10" />
-                    <ColumnDefinition Width="*" />
+                    <ColumnDefinition Width="54*" />
                 </Grid.ColumnDefinitions>
 
                 <Grid Grid.Column="0">
@@ -461,7 +467,7 @@
                             <ColumnDefinition Width="Auto" />
                         </Grid.ColumnDefinitions>
 
-                        <Button Grid.Column="0" Click="OnClearDataGrid" MinWidth="98" Style="{StaticResource RibbonButton}">
+                        <Button Grid.Column="0" Click="OnClearDataGrid" MinWidth="72" Style="{StaticResource RibbonButton}">
                             <StackPanel Orientation="Horizontal">
                                 <TextBlock Text="🔄" Foreground="{StaticResource RunBrush}" Margin="0,0,5,0" />
                                 <TextBlock Text="{loc:Tr Common.CLEAR}" FontWeight="SemiBold" />
@@ -478,14 +484,14 @@
                             <TextBox x:Name="OutputCurrBox" Text="0.00" Style="{StaticResource ReadoutBoxStyle}" />
                         </StackPanel>
 
-                        <Button Grid.Column="6" Click="OnSaveDisplayCsv" MinWidth="96" Style="{StaticResource RibbonButton}">
+                        <Button Grid.Column="6" Click="OnSaveDisplayCsv" MinWidth="72" Style="{StaticResource RibbonButton}">
                             <StackPanel Orientation="Horizontal">
                                 <TextBlock Text="💾" Margin="0,0,5,0" />
                                 <TextBlock Text="{loc:Tr Common.Save}" FontWeight="SemiBold" />
                             </StackPanel>
                         </Button>
 
-                        <Button Grid.Column="8" IsCancel="True" MinWidth="96" Style="{StaticResource RibbonButton}" Margin="0">
+                        <Button Grid.Column="8" IsCancel="True" MinWidth="72" Style="{StaticResource RibbonButton}" Margin="0">
                             <StackPanel Orientation="Horizontal">
                                 <TextBlock Text="✖" Foreground="{StaticResource FailBrush}" Margin="0,0,5,0" FontWeight="Bold" />
                                 <TextBlock Text="{loc:Tr Common.Exit}" FontWeight="SemiBold" />
@@ -499,15 +505,15 @@
                               BorderBrush="{StaticResource BorderBrush}" BorderThickness="1" Background="{StaticResource PanelBrush}"
                               RowHeight="24" FontSize="11.5">
                         <DataGrid.Columns>
-                            <DataGridTextColumn Header="{loc:Tr Main.Col.Function}" Binding="{Binding Function}" Width="68" />
-                            <DataGridTextColumn Header="{loc:Tr Main.Col.StepNo}" Binding="{Binding StepNo}" Width="124" />
-                            <DataGridTextColumn Header="{loc:Tr Main.Col.Command}" Binding="{Binding Command}" Width="84" FontFamily="Consolas, Microsoft YaHei UI" />
-                            <DataGridTextColumn Header="{loc:Tr Main.Col.Response}" Binding="{Binding Response}" Width="102" FontFamily="Consolas, Microsoft YaHei UI" />
+                            <DataGridTextColumn Header="{loc:Tr Main.Col.Function}" Binding="{Binding Function}" Width="68" MinWidth="54" />
+                            <DataGridTextColumn Header="{loc:Tr Main.Col.StepNo}" Binding="{Binding StepNo}" Width="124" MinWidth="88" />
+                            <DataGridTextColumn Header="{loc:Tr Main.Col.Command}" Binding="{Binding Command}" Width="84" MinWidth="62" FontFamily="Consolas, Microsoft YaHei UI" />
+                            <DataGridTextColumn Header="{loc:Tr Main.Col.Response}" Binding="{Binding Response}" Width="102" MinWidth="62" FontFamily="Consolas, Microsoft YaHei UI" />
                             <DataGridTextColumn Header="{loc:Tr Main.Col.Data}" Binding="{Binding Data}" Width="*" MinWidth="64" FontFamily="Consolas, Microsoft YaHei UI" />
-                            <DataGridTextColumn Header="{loc:Tr Main.Col.LimitMin}" Binding="{Binding LimitMin}" Width="76" FontFamily="Consolas, Microsoft YaHei UI" />
-                            <DataGridTextColumn Header="{loc:Tr Main.Col.LimitMax}" Binding="{Binding LimitMax}" Width="76" FontFamily="Consolas, Microsoft YaHei UI" />
-                            <DataGridTextColumn Header="{loc:Tr Common.Unit}" Binding="{Binding Unit}" Width="40" />
-                            <DataGridTextColumn Header="{loc:Tr Common.Result}" Binding="{Binding Result, Converter={StaticResource Ui.Converter.ResultText}}" Width="52" ElementStyle="{StaticResource StatusCell}" />
+                            <DataGridTextColumn Header="{loc:Tr Main.Col.LimitMin}" Binding="{Binding LimitMin}" Width="76" MinWidth="42" FontFamily="Consolas, Microsoft YaHei UI" />
+                            <DataGridTextColumn Header="{loc:Tr Main.Col.LimitMax}" Binding="{Binding LimitMax}" Width="76" MinWidth="42" FontFamily="Consolas, Microsoft YaHei UI" />
+                            <DataGridTextColumn Header="{loc:Tr Common.Unit}" Binding="{Binding Unit}" Width="40" MinWidth="40" />
+                            <DataGridTextColumn Header="{loc:Tr Common.Result}" Binding="{Binding Result, Converter={StaticResource Ui.Converter.ResultText}}" Width="52" MinWidth="65" ElementStyle="{StaticResource StatusCell}" />
                         </DataGrid.Columns>
                     </DataGrid>
                 </Grid>

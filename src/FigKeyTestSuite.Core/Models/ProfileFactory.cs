@@ -87,6 +87,17 @@ public static class ProfileFactory
         }
     }
 
+    // 仅在内存中补齐升级新增的可选项，现场同 ID 定义、勾选和自定义顺序优先。
+    internal static void AddMissingOptionalDvItems(ProductProfile profile)
+    {
+        if (profile.Id is not (ProductA or ProductB)) return;
+        foreach (var definition in DvItems())
+        {
+            if (definition.Id is not ("DV-PC-12V" or "DV-BOOT-03" or "DV-BC-03")) continue;
+            if (profile.FindItem(definition.Id) is null) profile.Items.Add(definition);
+        }
+    }
+
     /// <summary>
     /// 旧版本的 profiles\{旧ID}.profile.json 改存为 {新ID}.profile.json（保留用户对测试项、限值的修改）。
     /// 新文件已存在时只删除旧文件，避免同一产品出现两份配置。
@@ -545,9 +556,20 @@ public static class ProfileFactory
         yield return Host("DV-PC-01", "Step 10: Log System Current Consumption", DV, g, "instrument.current",
             "Current must be within specification at each supply voltage. Mark FAIL if any reading is out of range.", "Set the programmable power supply to 14 V, 9 V, and 16 V, and record the ammeter readings", Obj(("restore_voltage", 14)))
             .With(i => i.TimeoutMs = 120_000);
+        yield return Host("DV-PC-12V", "Record 12 V Supply Readings", DV, g, "dv.supply.snapshot",
+            "Record DUT terminal voltage, mean and peak sample current", "Read the configured per-DUT FK collector without changing the supply")
+            .With(i => { i.DefaultSelected = false; i.TimeoutMs = 20_000; });
         yield return Host("DV-BC-02", "Step 11: Read Final Boot Counters and Calculate Deltas", DV, g, "uds.bootcounter",
             "All fail_cnt_xxx deltas must be zero. Warn if Δ ≠ 0. Record boot_okay_cnt only.", "Δ = final value − initial value", Obj(("mode", "end")))
             .With(i => i.WarnOnly = true);
+        yield return Host("DV-BOOT-03", "Normal Shutdown (Simulation)", DV, g, "dv.power.lifecycle",
+            "Diagnostics stop after simulated KL15 is removed. Verify voltage/current after KL30 is removed.",
+            "Capture boot counters, stop Tester Present and simulate KL15 then KL30 off", Obj(("action", "shutdown")))
+            .With(i => { i.DefaultSelected = false; i.TimeoutMs = 15_000; });
+        yield return Host("DV-BC-03", "Controlled Restart (Simulation)", DV, g, "dv.power.lifecycle",
+            "Successful boot count increases by exactly one and all failure counters remain unchanged.",
+            "Restore simulated KL30 and KL15, reconnect DoIP, unlock and reread DID 0x0335", Obj(("action", "restart")))
+            .With(i => { i.DefaultSelected = false; i.TimeoutMs = 100_000; });
         yield return Host("DV-RPT-01", "Step 12: Generate Test Report", DV, g, "report.generate",
             "Generate the PDF and Excel reports successfully", "Report file name: [Product]_[MIS]_[DateTime]");
 

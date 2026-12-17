@@ -1,3 +1,4 @@
+using System.Buffers.Binary;
 using FigKeyTestSuite.Core.Comm.Can;
 using FigKeyTestSuite.Core.Comm.Uds;
 using FigKeyTestSuite.Core.Data;
@@ -138,6 +139,88 @@ public sealed class IntegrationTests : IAsyncLifetime
 
         // 执行结束后回到默认会话
         Assert.Equal(0x01, _hub.Uds!.CurrentSession);
+    }
+
+    [Fact]
+    public async Task Fsc_shutdown_then_restart_stops_diagnostics_and_increments_boot_counter_once()
+    {
+        _project.ReportPdf = _project.ReportExcel = false;
+        var engine = new TestEngine(_hub);
+        var run = await engine.RunAsync(_profile, _project,
+            [_profile.FindItem("DV-BOOT-03")!, _profile.FindItem("DV-BC-03")!], RunMode.DvPvAuto);
+
+        Assert.All(run.Results, result => Assert.True(result.Status == TestStatus.Pass, Describe(run)));
+        var shutdown = run.Results[0];
+        Assert.Equal(new[] { "Stop Tester Present and disconnect diagnostics", "KL15 off",
+            "Probe DoIP routing after KL15 off", "KL30 off" },
+            shutdown.Raw.Where(x => x.Channel == "Simulation").Select(x => x.Request));
+        Assert.Contains(shutdown.Measurements, m => m.Name == "Simulated DUT current" && m.Numeric == 0 && m.Pass == true);
+        var restart = run.Results[1];
+        Assert.Equal(new[] { "KL30 on", "KL15 on" },
+            restart.Raw.Where(x => x.Channel == "Simulation").Select(x => x.Request));
+        Assert.Contains(restart.Measurements, m => m.Name == "Δ boot_okay_cnt" && m.Numeric == 1 && m.Pass == true);
+        Assert.All(restart.Measurements.Where(m => m.Name.StartsWith("Δ fail_cnt")), m => Assert.True(m.Pass));
+    }
+
+    [Theory]
+    [InlineData(0, 0)]
+    [InlineData(2, 0)]
+    [InlineData(1, 1)]
+    public async Task Fsc_restart_rejects_wrong_success_delta_or_increased_failure_counter(int bootDelta, int failureDelta)
+    {
+        _project.ReportPdf = _project.ReportExcel = false;
+        var ecu = _hub.SimEcu!;
+        var counters = new byte[84];
+        BinaryPrimitives.WriteUInt64BigEndian(counters, 50);
+        ecu.ExtraDids[_profile.BootCounterDid] = counters;
+        var engine = new TestEngine(_hub);
+        engine.ItemFinished += (item, _) =>
+        {
+            if (item.Id != "DV-BOOT-03") return;
+            BinaryPrimitives.WriteUInt64BigEndian(counters, (ulong)(50 + bootDelta));
+            BinaryPrimitives.WriteUInt32BigEndian(counters.AsSpan(8), (uint)failureDelta);
+        };
+        var run = await engine.RunAsync(_profile, _project,
+            [_profile.FindItem("DV-BOOT-03")!, _profile.FindItem("DV-BC-03")!], RunMode.DvPvAuto);
+
+        Assert.Equal(TestStatus.Pass, run.Results[0].Status);
+        Assert.Equal(TestStatus.Fail, run.Results[1].Status);
+        Assert.False(ecu.Powered);
+        Assert.False(_hub.EcuConnected);
+    }
+
+    [Fact]
+    public async Task Fsc_restart_times_out_and_returns_simulated_dut_to_power_off()
+    {
+        _project.ReportPdf = _project.ReportExcel = false;
+        var ecu = _hub.SimEcu!;
+        var restart = _profile.FindItem("DV-BC-03")!.Clone();
+        restart.Params["timeout_s"] = 1;
+        var engine = new TestEngine(_hub);
+        engine.ItemFinished += (item, _) =>
+        {
+            if (item.Id == "DV-BOOT-03") ecu.BootDelaySeconds = 60;
+        };
+        var run = await engine.RunAsync(_profile, _project,
+            [_profile.FindItem("DV-BOOT-03")!, restart], RunMode.DvPvAuto);
+
+        Assert.Equal(TestStatus.Pass, run.Results[0].Status);
+        Assert.Equal(TestStatus.Fail, run.Results[1].Status);
+        Assert.Contains("DoIP readiness timed out", run.Results[1].Message);
+        Assert.False(ecu.Powered);
+    }
+
+    [Fact]
+    public async Task Fsc_restart_without_shutdown_in_this_run_skips_without_power_cycling()
+    {
+        _project.ReportPdf = _project.ReportExcel = false;
+        var ecu = _hub.SimEcu!;
+        var run = await new TestEngine(_hub).RunAsync(_profile, _project,
+            [_profile.FindItem("DV-BC-03")!], RunMode.DvPvAuto);
+        var result = Assert.Single(run.Results);
+        Assert.Equal(TestStatus.Skipped, result.Status);
+        Assert.True(ecu.Powered);
+        Assert.Empty(result.Raw);
     }
 
     [Fact]

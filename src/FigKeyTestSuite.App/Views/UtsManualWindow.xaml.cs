@@ -62,6 +62,7 @@ public partial class UtsManualWindow : Window
     {
         InitializeComponent();
         _vm = vm;
+        SimulationBadge.DataContext = vm;
 
         StepListGrid.ItemsSource = _stepItems;
         FunctionListGrid.ItemsSource = _functionItems;
@@ -85,11 +86,8 @@ public partial class UtsManualWindow : Window
             if (_closing) return;
             try
             {
-                var shutRes = await ShutdownManualPowerUiAsync(silent: true);
-                if (_closing) return;
-                if (!shutRes.Success)
-                    CurrentExecStateText.Text = shutRes.Message;
-                else if (_vm.HasDmcManualMode && File.Exists(_selectedScriptPath))
+                // 浏览窗口只读取状态，供电操作由启动、停止和手动控制入口负责。
+                if (_vm.HasDmcManualMode && File.Exists(_selectedScriptPath))
                     ReloadManualScript();
                 RebindHubSubscription();
                 await RefreshDmcRelaysAsync();
@@ -752,10 +750,7 @@ public partial class UtsManualWindow : Window
         {
             SyncTargetStationSelection();
             CurrentTargetText.Text = TargetLabel;
-            var shutRes = await ShutdownManualPowerUiAsync(silent: true);
-            CurrentExecStateText.Text = shutRes.Success
-                ? Loc.F("Manual.SelectedClickStart", TargetLabel)
-                : Loc.F("Manual.SelectedResetFailed", TargetLabel, shutRes.Message);
+            CurrentExecStateText.Text = Loc.F("Manual.SelectedClickStart", TargetLabel);
             await RefreshDmcRelaysAsync();
             await RefreshTelemetryAsync(silent: false);
         }
@@ -1215,7 +1210,7 @@ public partial class UtsManualWindow : Window
         "A2B2-T" => [("0-A2B1_1-A2B2", true)],
         "BUTTON_BOX_IN1-T" => [("BUTTON_BOX_IN_510R", false), ("BUTTON_BOX_IN_6.92K", false)],
         "BUTTON_BOX_IN2-T" => [("BUTTON_BOX_IN_510R", true), ("BUTTON_BOX_IN_6.92K", false)],
-        "BUTTON_BOX_IN3-T" => [("BUTTON_BOX_IN_510R", false), ("BUTTON_BOX_IN_6.92K", true)],
+        "BUTTON_BOX_IN3-T" => [("BUTTON_BOX_IN_510R", true), ("BUTTON_BOX_IN_6.92K", true)],
         "AI1-T" => [("IO1", false), ("IO2", false)],
         "AI2-T" => [("IO1", true), ("IO2", false)],
         "AI3-T" => [("IO1", true), ("IO2", true)],

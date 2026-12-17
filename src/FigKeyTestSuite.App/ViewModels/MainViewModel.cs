@@ -41,7 +41,7 @@ public partial class MainViewModel : ObservableObject
     private bool _suppressDirty;
     private CancellationTokenSource? _runCancellation;
     private TaskCompletionSource? _runCompletion;
-    private readonly SafeShutdownTracker _shutdownTracker = new();
+    private readonly SafeShutdownTracker _shutdownTracker;
     private Task? _shutdownWorkTask;
     private bool _shutdownCompleted;
 
@@ -80,10 +80,13 @@ public partial class MainViewModel : ObservableObject
     [ObservableProperty, NotifyPropertyChangedFor(nameof(CanRunSelectedItem))] private TestNodeViewModel? _selectedNode;
     [ObservableProperty] private ResultRow? _selectedResult;
     [ObservableProperty] private RunSummary? _selectedHistory;
+    [ObservableProperty] private IReadOnlyList<ResultRow> _historyDetails = [];
+    [ObservableProperty] private ResultRow? _selectedHistoryResult;
+    [ObservableProperty] private string _historyDetailTitle = "";
     [ObservableProperty] private string _projectPath = "";
     [ObservableProperty] private bool _isProjectDirty;
     [ObservableProperty] private string _windowTitle = App.DisplayName;
-    [ObservableProperty, NotifyPropertyChangedFor(nameof(IsSecondaryTabSelected))] private int _selectedTab = DefaultTab;
+    [ObservableProperty, NotifyPropertyChangedFor(nameof(IsSecondaryTabSelected), nameof(IsViewingHistory))] private int _selectedTab = DefaultTab;
     [ObservableProperty] private bool _autoScroll;
     [ObservableProperty] private bool _showStepTreeInSidebar;
     [ObservableProperty, NotifyPropertyChangedFor(nameof(CurrentUserDisplay))] private string _currentUserId = UserRoles.Operator;
@@ -120,7 +123,8 @@ public partial class MainViewModel : ObservableObject
     [RelayCommand] private void SetLanguageChinese() => Loc.Instance.SetLanguage(UiLanguage.ZhCn);
 
     public bool IsSecondaryTabSelected => SelectedTab >= 6;
-    /// <summary>仅限命令行 --demo 冒烟/长周期老化使用；正常交互启动始终为 false（强制实机硬件模式）。</summary>
+    public bool IsViewingHistory => SelectedTab is HistoryTabIndex or ResultsTabIndex;
+    /// <summary>仅限命令行 --demo 冒烟/长周期老化使用；正常交互启动始终为 false。界面上的模拟测试开关见 MainViewModel.Simulation.cs。</summary>
     internal bool AllowCliSimulation { get; set; }
 
     [ObservableProperty, NotifyPropertyChangedFor(nameof(CurrentStatusDisplay), nameof(CurrentModuleDisplay), nameof(BottomStatusState), nameof(BottomStatusText), nameof(Module1TabStatus))]
@@ -135,6 +139,10 @@ public partial class MainViewModel : ObservableObject
     [ObservableProperty, NotifyPropertyChangedFor(nameof(BottomStatusText), nameof(Module1TabStatus))] private int _passCount;
     [ObservableProperty, NotifyPropertyChangedFor(nameof(BottomStatusText), nameof(Module1TabStatus))] private int _failCount;
     [ObservableProperty, NotifyPropertyChangedFor(nameof(BottomStatusText))] private int _warnCount;
+    // 多工位的 WarnCount 统计整轮判定，测试项警告单独跨轮累计。
+    [ObservableProperty, NotifyPropertyChangedFor(nameof(HasStepWarnings), nameof(BottomStatusText))]
+    private int _stepWarningCount;
+    public bool HasStepWarnings => StepWarningCount > 0;
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(OverallLabel), nameof(CurrentStatusDisplay), nameof(BottomStatusState), nameof(BottomStatusText), nameof(Module1TabStatus))]
     private string _overallText = "—";
@@ -142,14 +150,10 @@ public partial class MainViewModel : ObservableObject
 
     public string CurrentStatusDisplay => IsPaused ? Loc.T("Status.Paused")
         : IsRunning ? Loc.T("Status.Testing")
-        : OverallText is "—" or "" ? Loc.T("Status.Ready")
+        : OverallText is "—" or "" ? Loc.T(HasLoadedScript ? "Status.Ready" : "Script.NotLoaded")
         : OverallText == "ABORT" ? Loc.T("Common.Stop") : OverallText;
 
-    public string CurrentModuleDisplay => IsDv
-        ? (IsRunning
-            ? (!string.IsNullOrEmpty(ActiveRunningModule) ? ActiveRunningModule : (SelectedStation?.DisplayName ?? "—"))
-            : (SelectedStation?.DisplayName ?? "—"))
-        : "Module 1";
+    public string CurrentModuleDisplay => IsDv ? SelectedStation?.DisplayName ?? "—" : "Module 1";
 
     /// <summary>格式化当前正在执行的步骤显示文本（如 "RF_TX - TxPower_1" 或 "WakeUP_Sleep-R002"）。</summary>
     internal static string FormatActiveStepText(TestItemDefinition item, string? stageGroup = null)
@@ -195,14 +199,18 @@ public partial class MainViewModel : ObservableObject
     public string BottomStatusState => IsPaused ? "Paused"
         : IsRunning ? "Running"
         : OverallText == "PASS" ? "Pass"
+        : OverallText is "PARTIAL" or "SKIP" ? "Warn"
         : OverallText is "FAIL" or "ERROR" or "ABORT" ? "Fail"
         : "Idle";
 
     public string BottomStatusText => IsPaused ? Loc.T("Status.TestPaused")
         : IsRunning ? Loc.F("Status.TestRunningDetail", BatchProgressText)
+        : OverallText == "PASS" && HasStepWarnings ? Loc.F("Status.PassWithStepWarnings", StepWarningCount)
         : OverallText == "PASS" ? Loc.F("Status.TestPass", PassCount, WarnCount)
+        : OverallText == "PARTIAL" ? Loc.T("Cycle.Result.Partial")
+        : OverallText == "SKIP" ? "SKIP"
         : OverallText is "FAIL" or "ERROR" or "ABORT" ? Loc.F("Status.TestFail", FailCount, PassCount)
-        : Loc.T("Status.ReadyBanner");
+        : Loc.T(HasLoadedScript ? "Status.ReadyBanner" : "Script.Start.LoadFirst");
 
     [ObservableProperty, NotifyPropertyChangedFor(nameof(Module1TabStatus))] private bool _hasRunningFailWarning;
 
@@ -232,6 +240,8 @@ public partial class MainViewModel : ObservableObject
         _fileLogger = new FileLogger(Path.Combine(dataDir, "logs"));
         _uiLogBuffer = new UiLogBuffer(Logs, _ui, MaxLogRows);
         _uiLogBuffer.BatchAppended += OnLogBatchAppended;
+        _shutdownTracker = new SafeShutdownTracker(Path.Combine(dataDir, "pending-hardware-shutdown.json"),
+            message => Info("ERROR", message));
         Store = new ResultStore(Path.Combine(dataDir, "results.db"));
         Engine = new TestEngine(Hub, store: Store);
         Monitor = new MonitorViewModel(Hub)
@@ -250,7 +260,10 @@ public partial class MainViewModel : ObservableObject
             AdminPasswordStore.CreateDefault(),
             () => WindowsAdministratorDebugAuthorization.Instance.GetDenialReason() is null);
         AdminSession.Changed += (_, _) =>
+        {
             CurrentUserRole = AdminSession.IsAuthenticated ? UserRoles.Admin : UserRoles.Operator;
+            OnAdminSessionChangedForSimulation();
+        };
         DebugAuthorization = new CallbackDebugAuthorization(() =>
             AdminSession.IsAuthenticated ? null : Loc.T("Debug.AppAdminRequired"));
         _profilesDir = Path.Combine(AppContext.BaseDirectory, "profiles");
@@ -271,7 +284,15 @@ public partial class MainViewModel : ObservableObject
     }
 
     private void OnTsnTrafficReported(ScriptLabViewExecutor.TsnTrafficReport report) =>
-        OnUi(() => Monitor.RecordTsnTraffic(report));
+        OnUi(() =>
+        {
+            Monitor.RecordTsnTraffic(report);
+            if (report.StationIndex < 0 || report.StationIndex >= Stations.Count) return;
+            var st = Stations[report.StationIndex];
+            var online = report.IsRunning || (!double.IsNaN(report.AvgMbps) && report.AvgMbps > 0);
+            if (report.Slot == 1) st.EthT1P5Online = online;
+            else if (report.Slot == 2) st.EthT1P6Online = online;
+        });
 
     private void OnLanguageChanged(UiLanguage _) => OnUi(() =>
     {
@@ -280,6 +301,9 @@ public partial class MainViewModel : ObservableObject
         OnPropertyChanged(nameof(CurrentUserDisplay));
         OnPropertyChanged(nameof(CurrentStatusDisplay));
         OnPropertyChanged(nameof(BottomStatusText));
+        OnPropertyChanged(nameof(ProgressCaption));
+        OnPropertyChanged(nameof(TimerCaption));
+        OnPropertyChanged(nameof(CounterCaption));
         OnPropertyChanged(nameof(RunNodeLabel));
         OnPropertyChanged(nameof(LogCountDisplay));
         OnPropertyChanged(nameof(CurrentModuleDisplay));
@@ -301,6 +325,7 @@ public partial class MainViewModel : ObservableObject
             st.TrimUiBuffersForMemoryPressure(500);
         while (SingleTraceRows.Count > 500) SingleTraceRows.RemoveAt(0);
         while (Results.Count > 500) Results.RemoveAt(0);
+        Info("WARN", "[MemoryWatchdog] Memory is critically low: the result tables now keep only the last 500 rows per module. Full results are still in the CSV and PDF logs.");
     }
 
     // 测试步骤的界面更新让用户输入和计时器先执行。收尾前等待同优先级的更新依次处理完。
@@ -323,6 +348,14 @@ public partial class MainViewModel : ObservableObject
         try
         {
             ProfileFactory.EnsureDefaultProfiles(_profilesDir);
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        {
+            // 普通用户在只读的安装目录下无法补写默认产品配置：不影响读取已有配置
+            Info("WARN", $"Could not write default product profiles to {_profilesDir} (folder is not writable for the current user): {e.Message}");
+        }
+        try
+        {
             foreach (var p in ConfigStore.LoadProfiles(_profilesDir)) Profiles.Add(p);
         }
         catch (Exception e)
@@ -335,7 +368,6 @@ public partial class MainViewModel : ObservableObject
             Profiles.Add(ProfileFactory.Create(ProfileFactory.ProductB));
         }
         Info("INFO", $"Loaded {Profiles.Count} product profiles ({_profilesDir})");
-        EnsureDefaultScripts();
 
         if (projectFile is not null && File.Exists(projectFile)) await LoadProjectAsync(projectFile);
         else await ApplyProjectAsync(new TestProject { TestKind = DefaultTestKind }, "");
@@ -345,6 +377,11 @@ public partial class MainViewModel : ObservableObject
 
     partial void OnSelectedTabChanged(int value)
     {
+        if (IsSingleDut && value is > 0 and <= StationTabIndex)
+        {
+            SelectedTab = DefaultTab;
+            return;
+        }
         Monitor.SetPollingContext(value == MonitorTabIndex, IsRunning);
         if (IsDv && value >= 0 && value < Stations.Count && !ReferenceEquals(SelectedStation, Stations[value]))
             SelectedStation = Stations[value];
@@ -381,19 +418,19 @@ public partial class MainViewModel : ObservableObject
         IsProjectDirty = true;
     }
 
-    private async Task ApplyProjectAsync(TestProject project, string path)
+    private async Task ApplyProjectAsync(TestProject project, string path, TestScript? loadedScript = null)
     {
         _loading = true;
         _suppressDirty = true;
         try
         {
-            project.UseSimulation = AllowCliSimulation;
+            project.UseSimulation = IsSimulationActive;
             await ReleaseStationsAsync();            // 工位运行时绑定的是旧工程的工位配置
             Project = project;
             ProjectPath = path;
             RebuildStations();
             ClearRunDisplay();
-            _script = ResolveProjectScript(project);  // 脚本决定产品、测试类型和序列
+            _script = loadedScript ?? ResolveProjectScript(project);
             var profile = Profiles.FirstOrDefault(p => p.Id == project.ProductId) ?? Profiles.First();
             project.ProductId = profile.Id;
             SelectedProfile = null;                  // 先清空，确保下面的赋值一定触发产品切换逻辑
@@ -421,13 +458,13 @@ public partial class MainViewModel : ObservableObject
         if (!IsProjectDirty || ConfirmDiscardChanges is null) return true;
         var choice = ConfirmDiscardChanges();
         if (choice is null) return false;
-        if (choice == true) return TrySaveProject();
+        if (choice == true) return TrySaveProjectInteractive();
         return true;
     }
 
     public bool TrySaveProject()
     {
-        if (string.IsNullOrEmpty(ProjectPath)) return SaveProjectWithDialog();
+        if (string.IsNullOrEmpty(ProjectPath)) return SaveProjectAsWithDialog();
         return SaveTo(ProjectPath);
     }
 
@@ -463,10 +500,14 @@ public partial class MainViewModel : ObservableObject
     }
 
     [RelayCommand]
-    private void SaveProject() => TrySaveProject();
+    private void SaveProject() => TrySaveProjectInteractive();
 
     [RelayCommand]
-    private void SaveProjectAs() => SaveProjectWithDialog();
+    private void SaveProjectAs()
+    {
+        if (!SaveProjectAsWithDialog() && LastSaveError is not null)
+            OfferSaveAsAfterFailure();
+    }
 
     private bool SaveProjectWithDialog()
     {
@@ -490,8 +531,16 @@ public partial class MainViewModel : ObservableObject
         return dialog.ShowDialog() == true && SaveTo(dialog.FileName);
     }
 
+    /// <summary>最近一次 <see cref="SaveTo"/> 失败的异常；保存成功时清空。界面据此给出失败原因。</summary>
+    public Exception? LastSaveError { get; private set; }
+
+    /// <summary>最近一次保存失败的目标文件路径。</summary>
+    public string LastSaveErrorPath { get; private set; } = "";
+
     public bool SaveTo(string file)
     {
+        LastSaveError = null;
+        LastSaveErrorPath = "";
         try
         {
             Project.Name = Path.GetFileNameWithoutExtension(file);
@@ -506,9 +555,68 @@ public partial class MainViewModel : ObservableObject
         }
         catch (Exception e)
         {
+            LastSaveError = e;
+            LastSaveErrorPath = file;
             Info("ERROR", "Could not save project: " + e.Message);
             return false;
         }
+    }
+
+    /// <summary>把保存异常翻译成本地化的原因说明（附原始系统信息）。</summary>
+    public static string DescribeSaveError(Exception? error)
+    {
+        if (error is null) return Loc.T("Project.SaveError.Unknown");
+        var reason = error switch
+        {
+            ReadOnlyFileException => Loc.T("Project.SaveError.ReadOnly"),
+            UnauthorizedAccessException => Loc.T("Project.SaveError.AccessDenied"),
+            DirectoryNotFoundException => Loc.T("Project.SaveError.DirectoryMissing"),
+            PathTooLongException => Loc.T("Project.SaveError.PathTooLong"),
+            IOException => Loc.T("Project.SaveError.Io"),
+            _ => Loc.T("Project.SaveError.Unknown"),
+        };
+        return Loc.F("Project.SaveError.Detail", reason, error.Message);
+    }
+
+    /// <summary>
+    /// 保存失败后提示原因，并询问是否另存为新工程文件。
+    /// 返回 true 表示另存成功；false 表示用户放弃或另存也失败。
+    /// </summary>
+    private bool OfferSaveAsAfterFailure()
+    {
+        while (LastSaveError is not null)
+        {
+            var choice = System.Windows.MessageBox.Show(
+                Loc.F("Project.SaveFailed.Body", LastSaveErrorPath, DescribeSaveError(LastSaveError)),
+                Loc.T("Project.SaveFailed.Title"),
+                System.Windows.MessageBoxButton.YesNo,
+                System.Windows.MessageBoxImage.Warning);
+            if (choice != System.Windows.MessageBoxResult.Yes) return false;
+            if (SaveProjectAsWithDialog()) return true;
+            if (LastSaveError is null) return false;     // 用户取消了另存对话框
+        }
+        return false;
+    }
+
+    /// <summary>
+    /// 保存当前工程；失败时弹窗说明原因并引导另存为。供主窗口“保存”和切换工程前的确认使用。
+    /// </summary>
+    public bool TrySaveProjectInteractive()
+    {
+        if (TrySaveProject()) return true;
+        return OfferSaveAsAfterFailure();
+    }
+
+    /// <summary>用户选择“仅本次应用”时记录日志；工程保持未保存状态，退出前仍会提示保存。</summary>
+    public void NoteSessionOnlyApply(string projectPath) =>
+        Info("WARN", "Project changes applied for this session only; the project file was not overwritten: " + projectPath);
+
+    /// <summary>弹出“另存为”对话框保存工程。用户取消时返回 false 且 <see cref="LastSaveError"/> 为 null。</summary>
+    public bool SaveProjectAsWithDialog()
+    {
+        LastSaveError = null;
+        LastSaveErrorPath = "";
+        return SaveProjectWithDialog();
     }
 
     // ============================ 产品切换 / 测试树 ============================
@@ -579,7 +687,7 @@ public partial class MainViewModel : ObservableObject
         }
     }
 
-    private void BuildTree(ProductProfile profile)
+    private void BuildTree(ProductProfile profile, HashSet<string>? currentSelection = null)
     {
         ClearTestItemSelection();
         // 序列来源是表格脚本：只有明确刷新/加载脚本后才生成测试组与步骤，默认打开时列表保持为空。
@@ -590,13 +698,13 @@ public partial class MainViewModel : ObservableObject
         }
         _items = roots.SelectMany(r => r.Items).ToList();
         foreach (var item in _items)
-            if (Project.ParamOverrides.TryGetValue(item.Id, out var overrides))
+            if (!ExcelScriptLoader.IsUnavailable(item) && Project.ParamOverrides.TryGetValue(item.Id, out var overrides))
                 item.Params = (JsonObject)overrides.DeepClone();
 
         foreach (var oldNode in AllTreeNodes()) oldNode.CheckedChanged -= OnTreeLeafCheckedChanged;
         Nodes.Clear();
         _nodeById = new Dictionary<string, TestNodeViewModel>();
-        var selected = Project.SelectedItems.Count > 0 ? Project.SelectedItems.ToHashSet() : null;
+        var selected = currentSelection ?? (Project.SelectedItems.Count > 0 ? Project.SelectedItems.ToHashSet() : null);
         var expandGroups = _items.Select(i => i.Group).Distinct().Count() <= 3;
         foreach (var (title, items) in roots)
         {
@@ -628,6 +736,9 @@ public partial class MainViewModel : ObservableObject
             FunctionGroups.Add(grp);
         RebuildSidebarCycleNodes();
         SelectedNode = null;
+        StartCommand.NotifyCanExecuteChanged();
+        OnPropertyChanged(nameof(CurrentStatusDisplay));
+        OnPropertyChanged(nameof(BottomStatusText));
     }
 
     private void ClearCurrentSelections()
@@ -776,11 +887,11 @@ public partial class MainViewModel : ObservableObject
     // ============================ 连接管理 ============================
 
 
-    /// <summary>正常产线模式关闭内置仿真服务使用实机；仅命令行 --demo 仿真老化时启动单工位仿真器。</summary>
+    /// <summary>正常产线模式关闭内置仿真服务使用实机；命令行 --demo 或管理员打开模拟测试时启动单工位仿真器。</summary>
     private async Task ApplySimulationAsync(bool restart = false)
     {
-        Project.UseSimulation = AllowCliSimulation;
-        if (AllowCliSimulation)
+        Project.UseSimulation = IsSimulationActive;
+        if (IsSimulationActive)
         {
             if (SelectedProfile is not { } profile) return;
             try
@@ -790,7 +901,7 @@ public partial class MainViewModel : ObservableObject
             }
             catch (Exception e)
             {
-                Info("ERROR", "Could not start CLI simulator: " + e.Message);
+                Info("ERROR", "Could not start simulator: " + e.Message);
             }
             return;
         }
@@ -830,11 +941,15 @@ public partial class MainViewModel : ObservableObject
 
     partial void OnIsRunningChanged(bool value)
     {
+        StartCommand.NotifyCanExecuteChanged();
+        LoadHistoryCommand.NotifyCanExecuteChanged();
         RefreshRunNodeCommand();
         ExportHistoryPdfCommand.NotifyCanExecuteChanged();
         ResetRunningLedCommand.NotifyCanExecuteChanged();
         Monitor.SetPollingContext(SelectedTab == MonitorTabIndex, value);
+        SetEthStatusPollingPaused(value);
         SystemSleepGuard.Set(value);
+        if (!value) ApplyPendingSimulationOff();
     }
 
     private bool CanResetRunningLed() => IsRunning;
@@ -854,7 +969,7 @@ public partial class MainViewModel : ObservableObject
     [RelayCommand(CanExecute = nameof(CanRunNode))]
     private Task RunNodeAsync(TestNodeViewModel? node)
     {
-        if (!CanRunNode(node)) return Task.CompletedTask;
+        if (!CanRunNode(node) || !ConfirmSimulationStart()) return Task.CompletedTask;
         return RunRoundsAsync(RunMode.Selected, [node!.Definition!], 1, TimeSpan.Zero, IsDv ? SelectedStation : null);
     }
 
@@ -862,7 +977,7 @@ public partial class MainViewModel : ObservableObject
         StationViewModel? stationTarget = null, int startRound = 1)
     {
         var profile = SelectedProfile;
-        if (profile is null || IsRunning || _loading || IsShuttingDown) return;
+        if (profile is null || IsRunning || _loading || IsShuttingDown || !CanStartWithCurrentPowerState()) return;
         var dv = mode == RunMode.DvPvAuto || stationTarget is not null;
         if (items.Count == 0)
         {
@@ -881,6 +996,22 @@ public partial class MainViewModel : ObservableObject
         var sequence = items.Select(item => item.Clone()).ToList();
         var effectiveStartRound = count > 0 ? Math.Clamp(startRound, 1, count) : Math.Max(1, startRound);
         var plannedRounds = count > 0 ? Math.Max(1, count - effectiveStartRound + 1) : 0;
+        IReadOnlyList<TestItemDefinition> repeatSequence = sequence;
+        if (mode == RunMode.DvPvAuto && stationTarget is null && _script is { IsFigKeySequence: false } &&
+            (plannedRounds != 1 || durationLimit > TimeSpan.Zero))
+        {
+            var prepareGroup = _cyclePrepareGroupNode?.Title;
+            repeatSequence = sequence.Where(item =>
+                !string.Equals(item.Group, "Initial", StringComparison.OrdinalIgnoreCase) &&
+                (prepareGroup is null || !string.Equals(item.Group, prepareGroup, StringComparison.OrdinalIgnoreCase))).ToList();
+            if (repeatSequence.All(ExcelScriptLoader.IsUnavailable))
+            {
+                Info("INFO", "Only initialization steps are selected. They will run once.");
+                count = effectiveStartRound;
+                plannedRounds = 1;
+                durationLimit = TimeSpan.Zero;
+            }
+        }
         var runStartedAt = DateTime.Now;
         using var cancellation = new CancellationTokenSource();
         var completion = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -899,16 +1030,20 @@ public partial class MainViewModel : ObservableObject
         var passed = 0;
         var aborted = 0;
         var skipped = 0;
+        var partialRounds = 0;
         var unsavedRuns = 0;
         IReadOnlyList<RunRecord>? lastRuns = null;
+        StationManager.DvBatch? stationBatch = null;
         var elapsed = new Stopwatch();
         var limitReached = false;
+        var batchOwnsPower = false;
+        void OnRoundStarting() => batchOwnsPower = true;
         var limitReason = (Log: "", Label: "");
         IsRunning = true;
         IsPaused = false;
         CanPause = false;
         OverallText = "Running";
-        PassCount = FailCount = WarnCount = 0;
+        PassCount = FailCount = WarnCount = StepWarningCount = 0;
         HasRunningFailWarning = false;
         foreach (var station in Stations) station.ResetRunningLed();
         RunInfoText = Loc.F("Run.Preparing", description);
@@ -917,6 +1052,7 @@ public partial class MainViewModel : ObservableObject
         else if (!dv && SelectedTab > StationTabIndex) SelectedTab = DefaultTab;
         try
         {
+            await _ethPollTask.WaitAsync(ct);
             if (stationTarget is not null)
             {
                 // 等待加载脚本时正在准备的工位，单项执行只使用选中的工位。
@@ -948,6 +1084,8 @@ public partial class MainViewModel : ObservableObject
                 // 配置检查放在创建测试数据目录之前：通道冲突等设置错误直接报错，不留下只有表头的空报告
                 if (stationTarget is null)
                     manager.ValidateDvRunSetup(profile, Project, sequence);
+                if (repeatSequence.Count > 0 && repeatSequence.Count < sequence.Count)
+                    stationBatch = manager.BeginDvBatch();
             }
 
             if (looping)
@@ -988,9 +1126,19 @@ public partial class MainViewModel : ObservableObject
                 if (cycle is not null) Info("INFO", $"Starting loop test{cycle}");
                 _activeRunLog?.BeginRound(_batchRound, count, description, elapsed.Elapsed);
 
-                lastRuns = dv
-                    ? await RunStationsRoundAsync(manager!, profile, sequence, ct, cycle, stationTarget)
-                    : await RunSingleRoundAsync(profile, sequence, mode, ct, cycle);
+                var roundSequence = finished > 0 ? repeatSequence : sequence;
+                if (finished == 1 && stationBatch is not null)
+                {
+                    _batchSteps = roundSequence.Count;
+                    ApplyStationSteps(roundSequence, resetBatch: false);
+                }
+                if (dv)
+                    lastRuns = await RunStationsRoundAsync(manager!, profile, roundSequence, ct, cycle, stationTarget, stationBatch, OnRoundStarting);
+                else
+                {
+                    OnRoundStarting();
+                    lastRuns = await RunSingleRoundAsync(profile, sequence, mode, ct, cycle);
+                }
                 if (!dv)
                     foreach (var run in lastRuns) CountFinalResult(run);
                 if (lastRuns.Count > 0)
@@ -1003,13 +1151,16 @@ public partial class MainViewModel : ObservableObject
                 var roundAborted = lastRuns.Any(run => run.Aborted);
                 var roundPassed = lastRuns.All(run => run.Overall == "PASS");
                 var roundSkipped = lastRuns.All(run => run.Overall == "SKIP");
+                var partial = lastRuns.Any(run => run.Overall == "PARTIAL") &&
+                    lastRuns.All(run => run.Overall is "PASS" or "PARTIAL" or "SKIP");
                 if (roundAborted) aborted++;
                 else if (roundPassed) passed++;
                 else if (roundSkipped) skipped++;
+                else if (partial) partialRounds++;
 
                 if (cycle is not null)
                 {
-                    var result = roundAborted ? "ABORT" : roundPassed ? "PASS" : roundSkipped ? "SKIP" : "FAIL";
+                    var result = roundAborted ? "ABORT" : roundPassed ? "PASS" : roundSkipped ? "SKIP" : partial ? "PARTIAL" : "FAIL";
                     Info(result, $"Loop test{cycle} finished: {result}");
                     _memoryWatchdog.MaybeCompactBetweenRounds();
                 }
@@ -1024,7 +1175,9 @@ public partial class MainViewModel : ObservableObject
             }
             OverallText = stationTarget is not null ? lastRuns![0].Overall
                 : limitReached && passed == finished ? "PASS"
+                : limitReached && partialRounds > 0 && passed + skipped + partialRounds == finished ? "PARTIAL"
                 : limitReached && skipped == finished ? "SKIP" : "FAIL";
+            _memoryWatchdog.MaybeCompactBetweenRounds(force: true);
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
         {
@@ -1037,6 +1190,15 @@ public partial class MainViewModel : ObservableObject
         }
         finally
         {
+            if (stationBatch is not null)
+            {
+                try { await stationBatch.DisposeAsync(); }
+                catch (Exception e)
+                {
+                    Info("ERROR", "Could not clean up the DV/PV batch: " + e.Message);
+                    OverallText = "ERROR";
+                }
+            }
             var savedLogDir = "";
             if (_activeRunLog is { } activeLog)
             {
@@ -1074,18 +1236,20 @@ public partial class MainViewModel : ObservableObject
                 if (looping)
                 {
                     var rounds = plannedRounds > 0 ? $"{finished} / {plannedRounds}" : finished.ToString();
-                    var failed = finished - passed - aborted - skipped;
+                    var failed = finished - passed - aborted - skipped - partialRounds;
+                    var partialNote = partialRounds > 0 ? $" · PARTIAL {partialRounds}" : "";
                     RunInfoText = Loc.F("Run.LoopFinishedSummary", rounds, persistenceNote, passed, failed, aborted) +
-                                  (skipped > 0 ? Loc.F("Run.SkippedSuffix", skipped) : "") + $" · {duration}" +
+                                  (skipped > 0 ? Loc.F("Run.SkippedSuffix", skipped) : "") + partialNote + $" · {duration}" +
                                   (limitReason.Label.Length > 0 ? $" · {limitReason.Label}" : "") + logNote;
                     var logSummary = $"Completed {rounds} rounds · PASS {passed} · FAIL {failed} · Aborted {aborted}" +
-                                     (skipped > 0 ? $" · Skipped {skipped}" : "") + $" · Elapsed {seconds:0.0} s" +
+                                     (skipped > 0 ? $" · Skipped {skipped}" : "") + partialNote + $" · Elapsed {seconds:0.0} s" +
                                      (limitReason.Log.Length > 0 ? $" · {limitReason.Log}" : "") + persistenceNote;
                     Info(OverallText, $"Loop test batch {batchId:N} finished: {OverallText}. {logSummary}");
                 }
                 else
                 {
-                    var result = dv && stationTarget is null && lastRuns is not null
+                    var result = OverallText == "PARTIAL" ? Loc.T("Cycle.Result.PartialMissing")
+                        : dv && stationTarget is null && lastRuns is not null
                         ? Loc.F("Run.ModulesPassed", lastRuns.Count(run => run.Overall == "PASS"), lastRuns.Count)
                         : OverallText;
                     var mis = dv ? "" : lastRuns?.FirstOrDefault()?.Mis;
@@ -1106,25 +1270,14 @@ public partial class MainViewModel : ObservableObject
                         lastRuns?.Any(run => run.Aborted) != true;
                     var endState = normalEnd ? _bench.Power.NormalEnd : _bench.Power.AbortEnd;
                     // 收尾策略和结果都写日志：成功关断原来是静默的，事后无法从日志确认中止后是否断电
-                    if (mode != RunMode.Selected)
+                    var ownsAutomaticShutdown = mode != RunMode.Selected && batchOwnsPower;
+                    if (ownsAutomaticShutdown)
                         Info("INFO", $"{(normalEnd ? "Normal end" : "Abort / error end")} per bench power settings: {endState}");
-                    if (mode != RunMode.Selected && (endState.PowerOff || endState.RelaysOff))
+                    else if (mode != RunMode.Selected)
+                        Info("INFO", "The test stopped before starting a round. This batch did not request power-off or relay reset.");
+                    if (ownsAutomaticShutdown && (endState.PowerOff || endState.RelaysOff))
                     {
-                        bool shutdownSucceeded;
-                        try
-                        {
-                            shutdownSucceeded = await ShutdownAutoPowerAsync(endState.PowerOff, endState.RelaysOff);
-                        }
-                        catch (Exception ex)
-                        {
-                            shutdownSucceeded = false;
-                            Info("ERROR", "Hardware shutdown failed: " + ex.Message);
-                        }
-                        _shutdownTracker.RecordAttempt(
-                            shutdownSucceeded,
-                            endState.PowerOff,
-                            endState.RelaysOff,
-                            "Hardware power-off or relay reset could not be confirmed after test run.");
+                        var shutdownSucceeded = await FinishAutomaticPowerAsync(endState);
                         if (!shutdownSucceeded)
                         {
                             RunInfoText += Loc.T("Run.HardwareShutdownIncomplete");
@@ -1504,9 +1657,12 @@ public partial class MainViewModel : ObservableObject
     private TestProject CreateRunProjectSnapshot()
     {
         var project = Project.Clone();
-        // 测试结束只生成 PDF_Log 下按测试项汇总的 PDF 文档日志；不再按工位生成 Reports\*_Station-N.pdf / .xlsx 报告
-        project.ReportPdf = false;
-        project.ReportExcel = false;
+        // 现场工程默认沿用按测试项汇总的日志，需独立工位报告的工程可显式启用。
+        if (!project.ExportStationReports)
+        {
+            project.ReportPdf = false;
+            project.ReportExcel = false;
+        }
         if (_activeRunLog is { } activeLog)
             project.ReportDirectory = Path.Combine(activeLog.Directory, "Reports");
         return project;
@@ -1547,24 +1703,29 @@ public partial class MainViewModel : ObservableObject
         catch (Exception e) { Info("ERROR", "Could not load test history: " + e.Message); }
     }
 
-    [RelayCommand]
+    [RelayCommand] private void ReturnToHistory() => SelectedTab = HistoryTabIndex;
+
+    [RelayCommand(CanExecute = nameof(CanViewHistory))]
     private void LoadHistory()
     {
         if (SelectedHistory is null || IsRunning) return;
         var run = Store.LoadRun(SelectedHistory.RunId);
         if (run is null) return;
-        _lastRun = run;
-        _lastBatchRuns = [run];
-        Results.Clear();
-        foreach (var r in run.Results) Results.Add(new ResultRow { Index = Results.Count + 1, Result = r });
-        SelectedResult = Results.FirstOrDefault();
-        PassCount = FailCount = WarnCount = 0;
-        CountFinalResult(run);
-        OverallText = run.Aborted ? "ABORT" : run.Overall;
-        RunInfoText = $"{Loc.T("Run.HistoryPrefix")} · {run.ProductName} · {RunModeLabel(run.Mode, run.TestKind)}{(string.IsNullOrEmpty(run.Station) ? "" : " · " + run.Station)}{(run.Cycle is null ? "" : $" · {RoundLabel(run.Cycle)}")} · {run.StartTime:yyyy-MM-dd HH:mm:ss}";
-        // 测试结果页已移除：停留在历史记录页，加载的记录用于导出 PDF
-        ExportHistoryPdfCommand.NotifyCanExecuteChanged();
+        // 历史明细单独展示，避免覆盖当前批次、工位选中项和导出对象。
+        HistoryDetails = run.Results.Select((result, i) => new ResultRow { Index = i + 1, Result = result }).ToList();
+        SelectedHistoryResult = HistoryDetails.FirstOrDefault(row => row.Status is TestStatus.Fail or TestStatus.Error)
+            ?? HistoryDetails.FirstOrDefault();
+        var source = Loc.T(run.Simulated ? "Sim.Badge" : "Main.History.Hardware");
+        HistoryDetailTitle = $"{source} · {run.StartTime:yyyy-MM-dd HH:mm:ss} · {run.ProductName} · {RunModeLabel(run.Mode, run.TestKind)}" +
+            (string.IsNullOrEmpty(run.Station) ? "" : $" · {run.Station}") +
+            (run.Cycle is null ? "" : $" · {RoundLabel(run.Cycle)}") +
+            $" · {SelectedHistory.VerdictDisplay}  (PASS {run.PassCount} / FAIL {run.FailCount} / WARN {run.WarnCount})";
+        SelectedTab = ResultsTabIndex;
     }
+
+    private bool CanViewHistory() => !IsRunning && SelectedHistory is not null;
+
+    partial void OnSelectedHistoryChanged(RunSummary? value) => LoadHistoryCommand.NotifyCanExecuteChanged();
 
     // ============================ 工程设置绑定 ============================
 
@@ -1597,10 +1758,10 @@ public partial class MainViewModel : ObservableObject
 
     public bool UseSimulation
     {
-        get => AllowCliSimulation && Project.UseSimulation;
+        get => IsSimulationActive && Project.UseSimulation;
         set
         {
-            Project.UseSimulation = AllowCliSimulation && value;
+            Project.UseSimulation = IsSimulationActive && value;
             OnPropertyChanged();
         }
     }
@@ -1777,7 +1938,12 @@ public partial class MainViewModel : ObservableObject
             {
                 try
                 {
-                    return await ShutdownAutoPowerAsync(pending.PowerOff, pending.RelaysOff, pending.CommandRelayLines);
+                    if (IsSimulationActive || pending.Targets is null)
+                    {
+                        Info("ERROR", Loc.T("Run.PendingHardwareShutdown"));
+                        return false;
+                    }
+                    return await pending.Targets.RetryAsync(pending, Info);
                 }
                 catch (Exception ex)
                 {
@@ -1790,6 +1956,7 @@ public partial class MainViewModel : ObservableObject
         await WaitForPdfExportsAsync(TimeSpan.FromMinutes(3));
         _memoryWatchdog.Dispose();
         StopEthStatusPolling();
+        await _ethPollTask;
         StopTempPolling();
         ScriptLabViewExecutor.TsnTrafficReported -= OnTsnTrafficReported;
         Loc.LanguageChanged -= OnLanguageChanged;
