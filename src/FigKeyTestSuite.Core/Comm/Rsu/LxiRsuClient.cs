@@ -159,6 +159,9 @@ public sealed class LxiRsuClient : IDisposable
     /// </summary>
     public Dictionary<(int Slot, string Signal), IReadOnlyList<RsuMatrixPoint>> MatrixRoutes { get; } = new();
 
+    /// <summary>RsuIo.ini 负载卡 / DIO 卡 / PWM 卡信号映射（Slot 1..6 -> Signal -> 点位列表，信号名不区分大小写）。</summary>
+    private readonly Dictionary<(int Slot, string Signal), IReadOnlyList<RsuIoPoint>> _ioRoutes = new(new SlotSignalComparer());
+
     /// <summary>34922A.ini 8 工位采集通道映射（DUT1..DUT8 -> Key -> ChannelSpec）。</summary>
     public Dictionary<(int Dut, string Key), string> DmmChannelMap { get; } = new();
 
@@ -649,9 +652,29 @@ public sealed class LxiRsuClient : IDisposable
         {
             _pwmoStates[(position, channel)] = (frequencyHz, dutyPercent, enable);
             var pwmiPos = CardPositions.GetValueOrDefault("PWMI45-1", (byte)4);
-            _pwmiSimInputs[(pwmiPos, channel)] = enable ? (frequencyHz, dutyPercent) : (0, 0);
-            _pwmiSimInputs[(position, channel)] = enable ? (frequencyHz, dutyPercent) : (0, 0);
+            var input = enable ? (frequencyHz, dutyPercent) : (0.0, 0.0);
+            _pwmiSimInputs[(pwmiPos, channel)] = input;
+            _pwmiSimInputs[(position, channel)] = input;
+            // RsuIo.ini 里把这个输出通道和另一个回读通道配成一对时，仿真的回读通道也收到这路信号
+            if (_simulated)
+                foreach (var (inPos, inCh) in PwmLoopbackTargets(position, channel))
+                    _pwmiSimInputs[(inPos, inCh)] = input;
         }
+    }
+
+    /// <summary>RsuIo.ini 里与 PWMO45（position, channel）配对的 PWMI45 回读通道（调用方持有 _sync）。</summary>
+    private List<(byte Pos, byte Ch)> PwmLoopbackTargets(byte position, byte channel)
+    {
+        var targets = new List<(byte, byte)>();
+        foreach (var list in _ioRoutes.Values)
+        {
+            var output = list.FirstOrDefault(p => p.Kind == RsuIoKind.PwmOut);
+            var input = list.FirstOrDefault(p => p.Kind == RsuIoKind.PwmIn);
+            if (output.Card is null || input.Card is null || output.Channel != channel) continue;
+            if (!CardPositions.TryGetValue(output.CardName, out var outPos) || outPos != position) continue;
+            if (CardPositions.TryGetValue(input.CardName, out var inPos)) targets.Add((inPos, input.Channel));
+        }
+        return targets;
     }
 
     /// <summary>本软件最后一次下发给 PWMO45 通道的设置；从未下发过返回 null。</summary>
@@ -673,6 +696,9 @@ public sealed class LxiRsuClient : IDisposable
                 _pwmoStates.Remove(k);
                 _pwmiSimInputs[(pwmiPos, k.Ch)] = (0, 0);
                 _pwmiSimInputs[(position, k.Ch)] = (0, 0);
+                if (_simulated)
+                    foreach (var target in PwmLoopbackTargets(position, k.Ch))
+                        _pwmiSimInputs[target] = (0, 0);
             }
         }
     }
@@ -698,7 +724,28 @@ public sealed class LxiRsuClient : IDisposable
     {
         var req = BuildAoWriteFrame(position, channel, volts);
         await TransceiveAsync(position, req, LxiCardType.AO15, ct).ConfigureAwait(false);
-        lock (_sync) _aoVolts[(position, channel)] = volts;
+        lock (_sync)
+        {
+            _aoVolts[(position, channel)] = volts;
+            // 仿真：RsuIo.ini 里同一信号配了 AO 和 AI 时，AI 通道读到这路 AO 的输出（回环自检）
+            if (_simulated)
+                foreach (var target in AoLoopbackTargets(position, channel))
+                    _aiSimVolts[target] = volts;
+        }
+    }
+
+    /// <summary>RsuIo.ini 里与 AO15（position, channel）同在一个信号里的 AI45 通道（调用方持有 _sync）。</summary>
+    private List<(byte Pos, byte Ch)> AoLoopbackTargets(byte position, byte channel)
+    {
+        var targets = new List<(byte, byte)>();
+        foreach (var list in _ioRoutes.Values)
+        {
+            if (!list.Any(p => p.Kind == RsuIoKind.AoOut && p.Channel == channel &&
+                               CardPositions.TryGetValue(p.CardName, out var aoPos) && aoPos == position)) continue;
+            foreach (var ai in list.Where(p => p.Kind == RsuIoKind.AiIn))
+                if (CardPositions.TryGetValue(ai.CardName, out var aiPos)) targets.Add((aiPos, ai.Channel));
+        }
+        return targets;
     }
 
     /// <summary>本软件最后一次下发给 AO15 通道的电压（V）；从未下发过返回 null。</summary>
@@ -827,9 +874,11 @@ public sealed class LxiRsuClient : IDisposable
         var baseName = Regex.Replace(cmd, @"([_-][TF]|[_-]?(?:ON|OFF))$", "", RegexOptions.IgnoreCase).Trim();
         var slot = slotIndex + 1;
 
-        // 1. 优先匹配已配置的 Configure.ini 矩阵点位（如 Current_N+、M1、A7_FL+ 等）；一个信号可对应多个点位，一起接通 / 断开
+        // 1. 优先匹配已配置的 Configure.ini 矩阵点位（如 Current_N+、M1、A7_FL+ 等）和 RsuIo.ini 负载卡 / DIO 点位（如 BT、ActiveH）；
+        //    一个信号可对应多个点位（可以跨卡、跨文件），一起接通 / 断开。PWM 通道只给 PWM 步骤用，Relay 步骤不动它
         var routes = FindMatrixRoutes(slot, baseName);
-        if (routes.Count > 0)
+        var ioRoutes = FindIoRoutes(slot, baseName).Where(p => p.Kind is RsuIoKind.Load or RsuIoKind.Dio or RsuIoKind.AoOut).ToList();
+        if (routes.Count > 0 || ioRoutes.Count > 0)
         {
             // 先把所有点位解析到板卡，缺板卡配置时一帧都不发
             var targets = new List<(RsuMatrixPoint Point, LxiCardType Type, byte Position)>();
@@ -843,11 +892,39 @@ public sealed class LxiRsuClient : IDisposable
                 }
                 targets.Add((point, type, position));
             }
+            var ioTargets = new List<(RsuIoPoint Point, LxiCardType Type, byte Position)>();
+            foreach (var point in ioRoutes)
+            {
+                if (!TryResolveIoCard(point, out var type, out var position))
+                    throw new InvalidOperationException($"RSU card {point.CardName} position is not configured for signal '{baseName}' (slot {slot})");
+                ioTargets.Add((point, type, position));
+            }
             var parts = new List<string>();
             foreach (var (point, type, position) in targets)
             {
                 await SetMatrixChannelAsync(type, position, point.Channel, turnOn ? point.Bus : (byte)0, ct).ConfigureAwait(false);
                 parts.Add($"RSU {type}(slot={position}) CH{point.Channel} -> {(turnOn ? $"BUS{point.Bus}" : "OFF")} [{point}]");
+            }
+            foreach (var (point, type, position) in ioTargets)
+            {
+                if (point.Kind == RsuIoKind.Load)
+                {
+                    var mode = turnOn ? point.Mode : LxiLoadMode.LoadOff;
+                    await SetLoadChannelAsync(type, position, point.Channel, mode, ct).ConfigureAwait(false);
+                    parts.Add($"RSU {type}(slot={position}) CH{point.Channel} -> {(turnOn ? RsuIoConfig.LoadModeText(mode) : "OFF")} [{point}]");
+                }
+                else if (point.Kind == RsuIoKind.AoOut)
+                {
+                    var volts = turnOn ? point.AoOn : point.AoOff;
+                    await SetAoVoltageAsync(position, point.Channel, volts, ct).ConfigureAwait(false);
+                    parts.Add($"LXI AO15(slot={position}) CH{point.Channel} -> {volts.ToString("0.###", CultureInfo.InvariantCulture)} V [{point}]");
+                }
+                else
+                {
+                    var high = turnOn != point.ActiveLow;
+                    await SetDioOutputPinAsync(position, point.Channel, high, ct).ConfigureAwait(false);
+                    parts.Add($"LXI DIO45(slot={position}) DO{point.Channel} -> {(high ? "HIGH" : "LOW")} [{point}]");
+                }
             }
             lock (_sync) _namedRelays[cmd] = turnOn;
             return string.Join("; ", parts);
@@ -1150,6 +1227,83 @@ public sealed class LxiRsuClient : IDisposable
         lock (_sync) return CardPositions.TryGetValue(cardName.Trim(), out position);
     }
 
+    /// <summary>按 RsuIo.ini 格式导入负载卡 / DIO 卡 / PWM 卡信号映射（格式见 <see cref="RsuIoConfig"/>），替换当前映射。</summary>
+    public void LoadIoMapFromIni(string path) => ApplyIoPoints(RsuIoConfig.Parse(File.ReadLines(path)));
+
+    /// <summary>用一组点位替换当前负载卡 / DIO / PWM 映射（同一 Module 同名信号的多个点位合成一组）。</summary>
+    public void ApplyIoPoints(IEnumerable<RsuIoPoint> points)
+    {
+        var groups = points.GroupBy(p => (p.SlotIndex, Signal: p.SignalName.Trim()), new SlotSignalComparer()).ToList();
+        lock (_sync)
+        {
+            _ioRoutes.Clear();
+            foreach (var g in groups) _ioRoutes[g.Key] = g.ToList();
+        }
+    }
+
+    /// <summary>按 Module 和信号名（不区分大小写）找 RsuIo.ini 点位；没有配置时返回空列表。</summary>
+    public IReadOnlyList<RsuIoPoint> FindIoRoutes(int slot, string signal)
+    {
+        lock (_sync) return _ioRoutes.TryGetValue((slot, (signal ?? "").Trim()), out var list) ? list.ToList() : [];
+    }
+
+    /// <summary>RsuIo.ini 信号映射的快照（加锁复制）。</summary>
+    public IReadOnlyList<RsuIoPoint> GetIoMapSnapshot()
+    {
+        lock (_sync)
+            return _ioRoutes.Values.SelectMany(l => l)
+                .OrderBy(p => p.SlotIndex).ThenBy(p => p.SignalName, StringComparer.OrdinalIgnoreCase).ThenBy(p => p.Kind)
+                .ToList();
+    }
+
+    /// <summary>
+    /// 按板卡名查 RsuIo.ini 点位所在板卡的型号和槽位号。实机上板卡必须在 5U.ini 里配置；
+    /// 仿真时没配置的按默认槽位（DIO45=3、PWMI45=4、PWMO45=5、负载卡=0）。
+    /// </summary>
+    public bool TryResolveIoCard(RsuIoPoint point, out LxiCardType type, out byte position)
+    {
+        position = 0;
+        if (!RsuCardCatalog.TryParseCardName(point.CardName, out type) || RsuIoConfig.KindOf(type) != point.Kind) return false;
+        lock (_sync)
+            if (CardPositions.TryGetValue(point.CardName, out position)) return true;
+        if (!Simulated) return false;
+        position = type switch
+        {
+            LxiCardType.DIO45 => 3,
+            LxiCardType.PWMI45 => 4,
+            LxiCardType.PWMO45 => 5,
+            LxiCardType.AI45 => 6,
+            LxiCardType.AO15 => 7,
+            _ => 0,
+        };
+        return true;
+    }
+
+    /// <summary>信号在本 Module 有没有要切换的点位（Configure.ini 矩阵点位，或 RsuIo.ini 的负载卡 / DIO / AO 点位）。</summary>
+    public bool HasSwitchRoutes(int slot, string signal) =>
+        FindMatrixRoutes(slot, signal).Count > 0 || FindIoRoutes(slot, signal).Any(p => p.Kind is RsuIoKind.Load or RsuIoKind.Dio or RsuIoKind.AoOut);
+
+    /// <summary>
+    /// Voltage / DMM_DC 步骤用的 AI 点位：先找命令本身这个信号的 AI 通道，再找本 Module 的 <see cref="RsuIoConfig.DefaultAiSignal"/>；都没有返回 null。
+    /// </summary>
+    public RsuIoPoint? FindAiPoint(int slot, string signal)
+    {
+        foreach (var name in new[] { signal, RsuIoConfig.DefaultAiSignal })
+        {
+            if (string.IsNullOrWhiteSpace(name)) continue;
+            foreach (var p in FindIoRoutes(slot, name))
+                if (p.Kind == RsuIoKind.AiIn) return p;
+        }
+        return null;
+    }
+
+    /// <summary>仿真时设定 AI45 某通道的输入电压（实机模式下忽略）；没设定过的通道仿真读数为 5 V。</summary>
+    public void SetSimulatedAiVoltage(byte position, byte channel, double volts)
+    {
+        lock (_sync)
+            if (_simulated) _aiSimVolts[(position, channel)] = volts;
+    }
+
     private sealed class SlotSignalComparer : IEqualityComparer<(int Slot, string Signal)>
     {
         public bool Equals((int Slot, string Signal) x, (int Slot, string Signal) y) =>
@@ -1202,14 +1356,17 @@ public sealed class LxiRsuClient : IDisposable
             CardPositions.Clear();
             MatrixMap.Clear();
             MatrixRoutes.Clear();
+            _ioRoutes.Clear();
             DmmChannelMap.Clear();
         }
 
         var cardIni = ResolveMapPath(cfg.CardMapIniPath, benchFilePath);
         var matrixIni = ResolveMapPath(cfg.MatrixIniPath, benchFilePath);
+        var ioIni = ResolveMapPath(cfg.IoIniPath, benchFilePath);
         var dmmIni = ResolveMapPath(cfg.DmmIniPath, benchFilePath);
         if (cardIni is not null) LoadCardPositionsFromIni(cardIni);
         if (matrixIni is not null) LoadMatrixMapFromIni(matrixIni);
+        if (ioIni is not null) LoadIoMapFromIni(ioIni);
         if (dmmIni is not null) LoadDmmChannelMapFromIni(dmmIni);
     }
 

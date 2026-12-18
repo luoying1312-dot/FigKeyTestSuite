@@ -96,6 +96,79 @@ public sealed class HistoryAndPdfExportRegressionTests : IAsyncLifetime
         return list;
     }
 
+    [Theory]
+    [InlineData(1, 0, 0)]
+    [InlineData(0, 1, 0)]
+    [InlineData(0, 0, 1)]
+    public void Partial_verdict_survives_history_reload(int unavailable, int missing, int incomplete)
+    {
+        var store = new ResultStore(Path.Combine(_tempDir, "partial.db"));
+        var run = new RunRecord
+        {
+            UnavailableSteps = unavailable, MissingRequiredSteps = missing, IncompletePhases = incomplete,
+            Results = [new TestResult { ItemId = "OK", Status = TestStatus.Pass }]
+        };
+        store.SaveRun(run);
+        Assert.Equal("PARTIAL", Assert.Single(store.ListRuns()).Overall);
+        var loaded = store.LoadRun(run.RunId)!;
+        Assert.Equal((unavailable, missing, incomplete),
+            (loaded.UnavailableSteps, loaded.MissingRequiredSteps, loaded.IncompletePhases));
+        Assert.Equal("PARTIAL", loaded.Overall);
+    }
+
+    [Theory]
+    [InlineData(TestStatus.Warn, 0, "WARN")]
+    [InlineData(TestStatus.Skipped, 0, "N/A")]
+    [InlineData(TestStatus.Skipped, 1, "PARTIAL")]
+    public void Power_cycle_without_passing_steps_matches_history(TestStatus status, int incomplete, string expected)
+    {
+        var summary = new CycleSummary { WarnSteps = status == TestStatus.Warn ? 1 : 0, IncompletePhases = incomplete };
+        var store = new ResultStore(Path.Combine(_tempDir, "no-pass.db"));
+        var run = new RunRecord { IsPowerCycleRun = true, IncompletePhases = incomplete, Results = [new TestResult { Status = status }] };
+        store.SaveRun(run);
+        Assert.Equal(expected, summary.Overall);
+        Assert.Equal(expected, store.LoadRun(run.RunId)!.Overall);
+    }
+
+    [Fact]
+    public void Legacy_partial_does_not_turn_into_pass_on_reexport()
+    {
+        var store = new ResultStore(Path.Combine(_tempDir, "legacy.db"));
+        var run = new RunRecord { Results = [new TestResult { Status = TestStatus.Pass }] };
+        store.SaveRun(run);
+        using (var conn = new Microsoft.Data.Sqlite.SqliteConnection($"Data Source={store.DatabasePath};Pooling=False"))
+        {
+            conn.Open();
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = "UPDATE runs SET overall='PARTIAL'";
+            cmd.ExecuteNonQuery();
+        }
+        Assert.Equal("PARTIAL", store.LoadRun(run.RunId)!.Overall);
+    }
+
+    [Fact]
+    public void Retention_preserves_failure_and_total_counts_after_reload()
+    {
+        var buffer = new CycleRunner.StationResultBuffer();
+        buffer.Add(new TestResult { ItemId = "first", Status = TestStatus.Fail });
+        for (int i = 0; i < CycleRunner.MaxRetainedResultsPerStation; i++)
+            buffer.Add(new TestResult { Status = TestStatus.Warn });
+        buffer.Add(new TestResult { Status = TestStatus.Pass });
+        var (rows, omitted) = buffer.Snapshot();
+        Assert.Equal(CycleRunner.MaxRetainedResultsPerStation, rows.Count);
+        Assert.Equal("first", rows[0].ItemId);
+        var store = new ResultStore(Path.Combine(_tempDir, "long.db"));
+        var run = new RunRecord { Results = rows, Omitted = omitted };
+        store.SaveRun(run);
+        var loaded = store.LoadRun(run.RunId)!;
+        Assert.Equal("FAIL", loaded.Overall);
+        Assert.Equal(1, loaded.PassCount);
+        Assert.Equal(1, loaded.FailCount);
+        Assert.Equal(CycleRunner.MaxRetainedResultsPerStation, loaded.WarnCount);
+        Assert.Equal(CycleRunner.MaxRetainedResultsPerStation + 2, loaded.TotalCount);
+        Assert.Equal(loaded.TotalCount, Assert.Single(store.ListRuns()).Total);
+    }
+
     [Fact]
     public async Task CycleRunner_persists_completed_station_runs_to_ResultStore()
     {
@@ -310,6 +383,47 @@ public sealed class HistoryAndPdfExportRegressionTests : IAsyncLifetime
             .Invoke(null, [csv])!;
 
     private static T Prop<T>(object o, string name) => (T)o.GetType().GetProperty(name)!.GetValue(o)!;
+
+    [Fact]
+    public void Late_shutdown_failure_overrides_saved_pass_and_aborted_display_without_fake_results()
+    {
+        var store = new ResultStore(Path.Combine(_tempDir, "shutdown.db"));
+        var run = new RunRecord { Results = [new TestResult { Status = TestStatus.Pass }] };
+        store.SaveRun(run);
+        run.ShutdownIncomplete = true;
+        run.Aborted = true;
+        store.SaveRun(run);
+        Assert.Equal("ERROR", Assert.Single(store.ListRuns()).VerdictDisplay);
+        var saved = store.LoadRun(run.RunId)!;
+        Assert.Equal("ERROR", saved.Overall);
+        Assert.True(saved.Aborted);
+        Assert.Equal(TestStatus.Pass, Assert.Single(saved.Results).Status);
+    }
+
+    [Theory]
+    [InlineData("ABORT", "PASS", "ABORT")]
+    [InlineData("ERROR", "PASS", "ERROR")]
+    [InlineData("PARTIAL", "PARTIAL", "PARTIAL")]
+    [InlineData("FAIL", "PASS", "PASS")]
+    [InlineData("FAIL", "FAIL", "FAIL")]
+    public void Automatic_pdf_and_reimport_retain_final_verdict_and_source(string batch, string station, string expected)
+    {
+        var dir = Path.Combine(_tempDir, "verdict");
+        Directory.CreateDirectory(dir);
+        var csv = Path.Combine(dir, "Module1_Prefix_Module4_20261218_Data.csv");
+        File.WriteAllLines(csv, [FigKeyLog.Header, "26/12/18 08:00:00,33,NaN,NaN,NaN,Module4,10,1,Test,T1,1,0,10,%,PASS"]);
+        var outcome = new TestLogOutcome(batch, true, new() { ["Module1"] = "WARN", ["Module4"] = station });
+        Assert.Equal(expected, outcome.Resolve("Module4", false));
+        Assert.Single(ReportService.ExportTestLogToPdf(dir, outcome: outcome));
+        var saved = System.Text.Json.JsonSerializer.Deserialize<TestLogOutcome>(
+            File.ReadAllText(Path.Combine(dir, "TestLogOutcome.json")))!;
+        Assert.Equal(expected, saved.Stations["Module4"]);
+        Assert.Single(ReportService.ExportTestLogToPdf(dir));
+        var reloaded = Assert.Single(ReportService.LoadRunsFromTestLogDirectory(dir));
+        Assert.True(reloaded.Simulated);
+        Assert.Equal("Module4", reloaded.Station);
+        Assert.Equal(expected, reloaded.Overall);
+    }
 
     [Fact]
     public void ParseCsvLogSummary_counts_tests_and_failures_per_item_across_rounds()

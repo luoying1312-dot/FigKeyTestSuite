@@ -23,6 +23,13 @@ public sealed class TestContext
     public bool Simulated => Hub.Simulated;
     public bool IsDv => Run.TestKind == nameof(TestKind.DV);
     public bool IsStationItem => Run.Mode == RunMode.Selected && Hub.Station is not null;
+    // 电源阶段拥有上电动作。只有同一台可协调的电源才允许在工作阶段扫描并恢复阶段电压。
+    internal bool InPowerCycle { get; init; }
+    internal double? SweepRestoreVoltage { get; init; }
+
+    public static bool MissingRequiredMeasurement(TestItemDefinition item, TestResult result) =>
+        result.Status == TestStatus.Skipped &&
+        item.Params.GetBool("required", item.Executor == "instrument.current" || result.MissingReadback);
 
     public void Info(string itemId, string message) => Log(new LogEntry(DateTime.Now, itemId, "INFO", message));
     public void Warn(string itemId, string message) => Log(new LogEntry(DateTime.Now, itemId, "WARN", message));

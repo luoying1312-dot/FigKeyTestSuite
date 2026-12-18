@@ -15,7 +15,7 @@ public sealed record RunSummary(string RunId, string Product, string Mode, strin
     public string Station { get; init; } = "";
     public bool Aborted { get; init; }
     /// <summary>界面展示的结论词：手动中止或触发中止的运行显示 ABORT，其余保持原始 Overall。</summary>
-    public string VerdictDisplay => Aborted ? "ABORT" : Overall;
+    public string VerdictDisplay => Aborted && Overall != "ERROR" ? "ABORT" : Overall;
 }
 
 /// <summary>测试结果数据库（SQLite）：每次执行一条 runs 记录，逐项结果存入 results；长周期自动按条数上限裁剪并截断 WAL。</summary>
@@ -69,26 +69,7 @@ public class ResultStore
     public virtual void SaveRun(RunRecord run)
     {
         // runs.json 只保存元数据和摘要字段，逐项 Results 仅存一份在 results 表，避免双倍膨胀
-        var metadata = new RunRecord
-        {
-            RunId = run.RunId,
-            ProductId = run.ProductId,
-            ProductName = run.ProductName,
-            Mode = run.Mode,
-            Cycle = run.Cycle,
-            TestKind = run.TestKind,
-            Station = run.Station,
-            Operator = run.Operator,
-            Mis = run.Mis,
-            SoftwareVersion = run.SoftwareVersion,
-            AgentVersion = run.AgentVersion,
-            SdkVersion = run.SdkVersion,
-            Mcm6cVersion = run.Mcm6cVersion,
-            Simulated = run.Simulated,
-            StartTime = run.StartTime,
-            EndTime = run.EndTime,
-            Aborted = run.Aborted,
-        };
+        var metadata = run.MetadataOnly();
 
         lock (_writeGate)
         {
@@ -112,7 +93,7 @@ public class ResultStore
                 cmd.Parameters.AddWithValue("$overall", run.Overall);
                 cmd.Parameters.AddWithValue("$pass", run.PassCount);
                 cmd.Parameters.AddWithValue("$fail", run.FailCount);
-                cmd.Parameters.AddWithValue("$total", run.Results.Count);
+                cmd.Parameters.AddWithValue("$total", run.TotalCount);
                 cmd.Parameters.AddWithValue("$sim", run.Simulated ? 1 : 0);
                 cmd.Parameters.AddWithValue("$op", run.Operator);
                 cmd.Parameters.AddWithValue("$json", JsonSerializer.Serialize(metadata, ConfigStore.JsonOptions));
@@ -270,11 +251,19 @@ public class ResultStore
     {
         using var conn = Open();
         using var cmd = conn.CreateCommand();
-        cmd.CommandText = "SELECT json FROM runs WHERE run_id = $id";
+        cmd.CommandText = "SELECT json, overall FROM runs WHERE run_id = $id";
         cmd.Parameters.AddWithValue("$id", runId);
-        if (cmd.ExecuteScalar() is not string json) return null;
-        var run = JsonSerializer.Deserialize<RunRecord>(json, ConfigStore.JsonOptions);
-        if (run is null || run.Results.Count > 0) return run;
+        RunRecord run;
+        using (var header = cmd.ExecuteReader())
+        {
+            if (!header.Read() || JsonSerializer.Deserialize<RunRecord>(header.GetString(0), ConfigStore.JsonOptions) is not { } saved)
+                return null;
+            run = saved;
+            // 旧版只在摘要保存 PARTIAL，不能从剩余明细还原具体缺项数。
+            run.LegacyPartial = header.GetString(1) == "PARTIAL" && run.UnavailableSteps == 0 &&
+                run.MissingRequiredSteps == 0 && run.IncompletePhases == 0;
+        }
+        if (run.Results.Count > 0) return run;
 
         // 兼容新格式：runs.json 不含 Results 时按顺序从 results 表回填
         using var rowsCmd = conn.CreateCommand();

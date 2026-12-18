@@ -328,9 +328,6 @@ public partial class MainWindow : Window
         new UtsDebugWindow(_vm, stationIndex) { Owner = this }.Show();
     }
 
-    private void OpenDisplayRelay_Click(object sender, RoutedEventArgs e) =>
-        new UtsDisplayRelayWindow(() => _vm.ActiveDisplayRsu, () => _vm.IsRunning) { Owner = this }.Show();
-
     private void OpenRsuChassis_Click(object sender, RoutedEventArgs e)
     {
         var existing = Application.Current.Windows.OfType<UtsRsuChassisWindow>().FirstOrDefault();
@@ -342,6 +339,19 @@ public partial class MainWindow : Window
             return;
         }
         new UtsRsuChassisWindow(_vm.CreateRsuChassisContext()) { Owner = this }.Show();
+    }
+
+    private void OpenMcp_Click(object sender, RoutedEventArgs e)
+    {
+        var existing = Application.Current.Windows.OfType<UtsMcpWindow>().FirstOrDefault();
+        if (existing is not null)
+        {
+            if (existing.WindowState == WindowState.Minimized)
+                existing.WindowState = WindowState.Normal;
+            existing.Activate();
+            return;
+        }
+        new UtsMcpWindow(_vm) { Owner = this }.Show();
     }
 
     private void OpenZhongshengIo_Click(object sender, RoutedEventArgs e)

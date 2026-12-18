@@ -546,7 +546,6 @@
                                         <MenuItem Header="{loc:Tr Main.Menu.SixStationOverview}" Click="SelectTabMenu_Click" Tag="6" />
                                         <MenuItem Header="{loc:Tr Main.Menu.DisplayWaveform}" Command="{Binding ShowWaveformTabCommand}" />
                                         <Separator />
-                                        <MenuItem Header="{loc:Tr Main.Menu.DisplayRelay}" Click="OpenDisplayRelay_Click" />
                                         <MenuItem Header="{loc:Tr Main.Menu.RsuChassis}" Click="OpenRsuChassis_Click" />
                                         <MenuItem Header="{loc:Tr Main.Menu.ZhongshengIo}" Click="OpenZhongshengIo_Click" />
                                         <MenuItem Header="{loc:Tr Main.Menu.ScreenDisplay}" Click="OpenScreenDisplay_Click" />
@@ -586,6 +585,8 @@
                                         <MenuItem Header="{loc:Tr Main.Menu.SaveAs}" Command="{Binding SaveProjectAsCommand}" />
                                         <Separator />
                                         <MenuItem Header="{loc:Tr Main.Menu.OpenReportsFolder}" Command="{Binding OpenReportDirCommand}" />
+                                        <Separator />
+                                        <MenuItem Header="{loc:Tr Main.Menu.AiInterface}" Click="OpenMcp_Click" />
                                     </ContextMenu>
                                 </Button.ContextMenu>
                                 <StackPanel Orientation="Horizontal">

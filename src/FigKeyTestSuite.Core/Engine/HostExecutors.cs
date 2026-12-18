@@ -422,7 +422,11 @@ public sealed class DvPowerOnExecutor : ITestExecutor
         var voltage = item.Params.GetDouble("voltage", 14.0);
         var psu = ctx.Hub.PowerSupply;
         var shared = ctx.Hub.SharedBench;
-        if (ctx.IsStationItem)
+        if (ctx.InPowerCycle)
+        {
+            result.Measurements.Add(Measurement.Text("Power-On", "Managed by cycle phase"));
+        }
+        else if (ctx.IsStationItem)
         {
             ctx.Info(item.Id, "A single-station run checks DoIP readiness on the powered ECU");
             result.Measurements.Add(Measurement.Text("Shared Supply Power-On", "Skipped"));
@@ -623,6 +627,12 @@ public sealed class InstrumentCurrentExecutor : ITestExecutor
             return;
         }
         var shared = ctx.Hub.SharedBench;
+        if (ctx.InPowerCycle && (ctx.SweepRestoreVoltage is null || shared is null))
+        {
+            result.Status = TestStatus.Skipped;
+            result.Message = "Current sweep requires a shared supply controlled by the active work phase.";
+            return;
+        }
         var canMeasure = shared is not null
             ? shared.HasMeter && shared.HasPowerSupply
             : ctx.Hub.CurrentMeter is not null && ctx.Hub.PowerSupply is not null;
@@ -691,7 +701,7 @@ public sealed class InstrumentCurrentExecutor : ITestExecutor
         var settle = ctx.Simulated ? 150 : ctx.Project.Instruments.SettleMs;
         ctx.Info(item.Id, "Waiting for the other stations to reach current logging before changing the shared supply voltage");
         var sweep = await shared.MeasureSweepAsync(ctx.StationIndex, ctx.Profile.Currents.Select(c => c.Voltage).ToList(),
-            settle, item.Params.GetDouble("restore_voltage", 14.0), ct).ConfigureAwait(false);
+            settle, ctx.SweepRestoreVoltage ?? item.Params.GetDouble("restore_voltage", 14.0), ct).ConfigureAwait(false);
         var n = sweep.PoweredStations;
         if (sweep.ChannelmA is { } perChannel)
         {

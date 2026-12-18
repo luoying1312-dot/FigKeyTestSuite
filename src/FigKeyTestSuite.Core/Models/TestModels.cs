@@ -156,6 +156,8 @@ public sealed record StepAttempt(
 /// <summary>测试项执行结果。</summary>
 public sealed class TestResult
 {
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public bool MissingReadback { get; set; }
     public string ItemId { get; set; } = "";
     public string Name { get; set; } = "";
     [JsonConverter(typeof(JsonStringEnumConverter))]
@@ -362,6 +364,12 @@ public sealed class TestResult
         text.Length <= maxLen ? text : text[..(maxLen - 1)] + "…";
 }
 
+/// <summary>长循环超出明细保留上限后，已移除行的累计统计。</summary>
+public sealed record OmittedResults(int Pass, int Fail, int Warn, int Skip)
+{
+    [JsonIgnore] public int Total => Pass + Fail + Warn + Skip;
+}
+
 /// <summary>一次完整执行（批次）的记录，用于入库与生成报告。</summary>
 public sealed class RunRecord
 {
@@ -390,14 +398,41 @@ public sealed class RunRecord
     /// <summary>自动测试中已勾选、因缺少台架资料而无法执行的步骤数。</summary>
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
     public int UnavailableSteps { get; set; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public int MissingRequiredSteps { get; set; }
 
-    [JsonIgnore] public int PassCount => Results.Count(r => r.Status == TestStatus.Pass);
-    [JsonIgnore] public int FailCount => Results.Count(r => r.Status is TestStatus.Fail or TestStatus.Error);
-    [JsonIgnore] public int WarnCount => Results.Count(r => r.Status == TestStatus.Warn);
-    [JsonIgnore] public int SkipCount => Results.Count(r => r.Status is TestStatus.Skipped or TestStatus.Aborted);
-    [JsonIgnore] public string Overall => Aborted || FailCount > 0 ? "FAIL"
-        : Results.Count == 0 ? "N/A"
-        : Results.All(r => r.Status == TestStatus.Skipped) ? "SKIP"
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public int IncompletePhases { get; set; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public bool IsPowerCycleRun { get; set; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public OmittedResults? Omitted { get; set; }
+    [JsonIgnore] internal bool LegacyPartial { get; set; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? LogVerdict { get; set; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public bool ShutdownIncomplete { get; set; }
+
+    internal RunRecord MetadataOnly()
+    {
+        var copy = (RunRecord)MemberwiseClone();
+        copy.Results = [];
+        return copy;
+    }
+
+    [JsonIgnore] public int TotalCount => Results.Count + (Omitted?.Total ?? 0);
+    [JsonIgnore] public int PassCount => Results.Count(r => r.Status == TestStatus.Pass) + (Omitted?.Pass ?? 0);
+    [JsonIgnore] public int FailCount => Results.Count(r => r.Status is TestStatus.Fail or TestStatus.Error) + (Omitted?.Fail ?? 0);
+    [JsonIgnore] public int WarnCount => Results.Count(r => r.Status == TestStatus.Warn) + (Omitted?.Warn ?? 0);
+    [JsonIgnore] public int SkipCount => Results.Count(r => r.Status is TestStatus.Skipped or TestStatus.Aborted) + (Omitted?.Skip ?? 0);
+    [JsonIgnore] public string Overall => ShutdownIncomplete ? "ERROR"
+        : LogVerdict is "ERROR" or "ABORT" ? LogVerdict
+        : Aborted || FailCount > 0 || LogVerdict == "FAIL" ? "FAIL"
+        : LogVerdict is "PARTIAL" or "SKIP" or "WARN" or "N/A" ? LogVerdict
+        : LegacyPartial || MissingRequiredSteps > 0 || IncompletePhases > 0 ? "PARTIAL"
+        : IsPowerCycleRun && PassCount == 0 ? (WarnCount > 0 ? "WARN" : "N/A")
+        : TotalCount == 0 ? "N/A"
+        : SkipCount == TotalCount ? "SKIP"
         : UnavailableSteps > 0 ? "PARTIAL"
         : Mode == RunMode.Selected && Station.Length > 0 && WarnCount > 0 ? "WARN" : "PASS";
 

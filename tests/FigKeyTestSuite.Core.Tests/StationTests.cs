@@ -384,6 +384,25 @@ public sealed class StationTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task Rejoined_station_waits_for_fresh_current_sweep()
+    {
+        var bench = new FakeBench();
+        var coordinator = new SharedBenchCoordinator(bench, bench);
+        coordinator.BeginRun([0, 3]);
+        coordinator.Leave(3);
+        var old = await coordinator.MeasureSweepAsync(0, [9], 0, 14, CancellationToken.None);
+        coordinator.Rejoin(3);
+        var waiting = coordinator.MeasureSweepAsync(3, [12], 0, 14, CancellationToken.None);
+        Assert.False(waiting.IsCompleted);
+        var current = await coordinator.MeasureSweepAsync(0, [12], 0, 14, CancellationToken.None)
+            .WaitAsync(TimeSpan.FromSeconds(3));
+        Assert.Same(current, await waiting);
+        Assert.NotSame(old, current);
+        Assert.Equal(2, coordinator.SweepCount);
+        Assert.Contains(12.0, current.TotalmA.Keys);
+    }
+
+    [Fact]
     public async Task MeasureSweepAsync_fails_fast_when_run_token_is_already_canceled_or_canceled_while_waiting()
     {
         var bench = new FakeBench();

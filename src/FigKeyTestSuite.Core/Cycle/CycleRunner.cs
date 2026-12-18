@@ -202,6 +202,7 @@ public sealed class CycleSummary
     public int FailSteps { get; set; }
     public int WarnSteps { get; set; }
     public int SkipSteps { get; set; }
+    public int MissingRequiredSteps { get; set; }
     public int DataRows { get; set; }
     public int FailRows { get; set; }
     public int BusLogWriteFailures { get; set; }
@@ -223,24 +224,26 @@ public sealed class CycleSummary
     /// <summary>
     /// 总体结论。有步骤因缺资料没有执行或阶段首遍必需步骤未跑完时，全部通过也只算 PARTIAL，不报 PASS。
     /// </summary>
-    public string Overall => Verdict(PassSteps, FailSteps, WarnSteps, IncompletePhases);
+    public string Overall => Verdict(PassSteps, FailSteps, WarnSteps, IncompletePhases, MissingRequiredSteps);
 
     /// <summary>工位按自身的步骤和未完成阶段判定。批次错误、中止和共用的缺资料步骤仍对所有工位生效。</summary>
     public string StationVerdict(int index)
     {
         var totals = Stations.FirstOrDefault(s => s.Index == index);
-        return Verdict(totals?.Pass ?? 0, totals?.Fail ?? 0, totals?.Warn ?? 0, totals?.IncompletePhases ?? 0);
+        return Verdict(totals?.Pass ?? 0, totals?.Fail ?? 0, totals?.Warn ?? 0, totals?.IncompletePhases ?? 0, totals?.MissingRequiredSteps ?? 0);
     }
 
-    private string Verdict(int pass, int fail, int warn, int incomplete) =>
+    private string Verdict(int pass, int fail, int warn, int incomplete, int missing) =>
         Error.Length > 0 ? "ERROR" : Aborted ? "ABORT" : fail > 0 ? "FAIL"
+        : missing > 0 || incomplete > 0 ? "PARTIAL"
         : pass == 0 ? (warn > 0 ? "WARN" : "N/A")
-        : (NotExecutedSteps > 0 || incomplete > 0) ? "PARTIAL" : "PASS";
+        : NotExecutedSteps > 0 ? "PARTIAL" : "PASS";
 }
 
 public sealed record CycleStationTotals(int Index, int Pass, int Fail, int Warn, int Skip)
 {
     public int IncompletePhases { get; init; }
+    public int MissingRequiredSteps { get; init; }
 }
 public sealed record CycleUnavailableStep(string Id, string Stage, string Sheet, int Row, string Need, string Reason, bool Selected);
 
@@ -351,9 +354,9 @@ public sealed class CycleRunner
 
         var clock = Stopwatch.StartNew();
         var prepared = new HashSet<int>();
-        var stationCounts = stations.ToDictionary(station => station.Index, _ => new int[4]); // pass, fail, warn, skip
+        var stationCounts = stations.ToDictionary(station => station.Index, _ => new int[5]); // pass, fail, warn, skip, required skip
         var incompleteByStation = stations.ToDictionary(station => station.Index, _ => 0);
-        var stationResults = stations.ToDictionary(station => station.Index, _ => new List<TestResult>());
+        var stationResults = stations.ToDictionary(station => station.Index, _ => new StationResultBuffer());
         var declaredLines = plan.DeclaredLines.Count > 0 ? plan.DeclaredLines : BenchConfig.SupplyLines;
         PowerCyclePhase? lastPhase = null;
         var supplyStarted = false;
@@ -470,7 +473,10 @@ public sealed class CycleRunner
                     ExceptionDispatchInfo? firstFailure = null;
                     // 共享程控电源：登记本阶段并行的工位，脚本里的调压步骤（如 BUB_Sleep_8V / BUB_Sleep_N）等所有工位到齐后统一执行；
                     // 工位结束本阶段即退出同步，不再让其他工位等它
-                    var phaseBench = stations.Count > 1 ? stations.Select(s => s.Hub.SharedBench).FirstOrDefault(b => b is not null) : null;
+                    var phaseBench = stations.FirstOrDefault()?.Hub.SharedBench;
+                    if (lists.Values.SelectMany(items => items).Any(i => i.Executor == "instrument.current") &&
+                        stations.Any(s => !ReferenceEquals(s.Hub.SharedBench, phaseBench)))
+                        throw new TestSetupException("All stations must use the same coordinator for the current sweep.");
                     phaseBench?.BeginRun(stations.Select(s => s.Index), phaseToken);
                     var tasks = stations.Select(station => Task.Run(async () =>
                     {
@@ -512,7 +518,17 @@ public sealed class CycleRunner
                         watchStop.Cancel();
                         await phaseEndWatch.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
                         if (phaseBench is not null)
-                            await phaseBench.WaitForOperationsAsync().ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+                        {
+                            var pending = phaseBench.WaitForOperationsAsync();
+                            try { await pending.ConfigureAwait(false); }
+                            catch (OperationCanceledException) when (pending.IsCanceled && phaseToken.IsCancellationRequested) { }
+                            catch (Exception error)
+                            {
+                                var detail = pending.Exception?.Flatten().Message ?? error.Message;
+                                var primary = firstFailure is null ? "" : firstFailure.SourceException.Message + " | ";
+                                throw new TestSetupException(primary + "Shared bench operation failed: " + detail);
+                            }
+                        }
                     }
                     firstFailure?.Throw();
                     ct.ThrowIfCancellationRequested();
@@ -544,6 +560,7 @@ public sealed class CycleRunner
         }
         catch (Exception e)
         {
+            summary.Aborted = ct.IsCancellationRequested;
             summary.Error = e.Message;
             Write("ERROR", "Cycle test stopped: " + e.Message);
         }
@@ -562,7 +579,7 @@ public sealed class CycleRunner
                             {
                                 ctx.Run.Results.Add(result);
                                 CountStep(stationCounts[station.Index], result.Status);
-                                RecordStationResult(stationResults[station.Index], result);
+                                stationResults[station.Index].Add(result);
                                 try
                                 {
                                     var env = options.Environment?.Invoke() ?? EnvironmentReading.Missing;
@@ -628,13 +645,14 @@ public sealed class CycleRunner
                 var counts = stationCounts[station.Index];
                 return new CycleStationTotals(station.Index, counts[0], counts[1], counts[2], counts[3])
                 {
-                    IncompletePhases = incompleteByStation[station.Index]
+                    IncompletePhases = incompleteByStation[station.Index], MissingRequiredSteps = counts[4]
                 };
             }).ToArray();
             summary.PassSteps = summary.Stations.Sum(station => station.Pass);
             summary.FailSteps = summary.Stations.Sum(station => station.Fail);
             summary.WarnSteps = summary.Stations.Sum(station => station.Warn);
             summary.SkipSteps = summary.Stations.Sum(station => station.Skip);
+            summary.MissingRequiredSteps = summary.Stations.Sum(station => station.MissingRequiredSteps);
             summary.DataRows = log.DataRows;
             summary.FailRows = log.FailRows;
             try { log.StopTdmsSampling(); }
@@ -695,12 +713,7 @@ public sealed class CycleRunner
                     ? options.SlotDuts[station.Index] ?? ""
                     : "";
                 var mis = !string.IsNullOrWhiteSpace(station.Dut) ? station.Dut : slotDut;
-                List<TestResult> resultsCopy;
-                var bucket = stationResults[station.Index];
-                lock (bucket)
-                {
-                    resultsCopy = new List<TestResult>(bucket);
-                }
+                var (resultsCopy, omitted) = stationResults[station.Index].Snapshot();
                 if (summary.Error.Length > 0 && !resultsCopy.Any(r => r.Status is TestStatus.Fail or TestStatus.Error))
                 {
                     resultsCopy.Add(new TestResult
@@ -731,6 +744,11 @@ public sealed class CycleRunner
                     StartTime = started,
                     EndTime = summary.Stopped,
                     Aborted = summary.Aborted,
+                    IsPowerCycleRun = true,
+                    UnavailableSteps = summary.NotExecutedSteps,
+                    MissingRequiredSteps = stationCounts[station.Index][4],
+                    IncompletePhases = incompleteByStation[station.Index],
+                    Omitted = omitted,
                     Results = resultsCopy,
                 };
                 if (_store is not null)
@@ -859,16 +877,36 @@ public sealed class CycleRunner
         }
     }
 
-    private static void RecordStationResult(List<TestResult> results, TestResult result)
+    internal sealed class StationResultBuffer
     {
-        lock (results)
+        private readonly LinkedList<TestResult> _rows = new();
+        private readonly Queue<LinkedListNode<TestResult>> _passes = new();
+        private readonly Queue<LinkedListNode<TestResult>> _other = new();
+        private readonly int[] _omitted = new int[4];
+
+        public void Add(TestResult result)
         {
-            if (results.Count >= MaxRetainedResultsPerStation)
+            lock (_rows)
             {
-                var dropIdx = results.FindIndex(r => r.Status == TestStatus.Pass);
-                results.RemoveAt(dropIdx >= 0 ? dropIdx : 0);
+                var node = _rows.AddLast(result);
+                if (result.Status == TestStatus.Pass) _passes.Enqueue(node);
+                else if (result.Status is not (TestStatus.Fail or TestStatus.Error)) _other.Enqueue(node);
+                if (_rows.Count <= MaxRetainedResultsPerStation) return;
+                // 优先保留失败以及最近的告警。按插入顺序输出，不再每次扫描和搬移整张列表。
+                var drop = _passes.TryDequeue(out var pass) ? pass :
+                    _other.TryDequeue(out var other) ? other : _rows.First!;
+                CountStep(_omitted, drop.Value.Status);
+                _rows.Remove(drop);
             }
-            results.Add(result);
+        }
+
+        public (List<TestResult>, OmittedResults?) Snapshot()
+        {
+            lock (_rows)
+            {
+                var counts = new OmittedResults(_omitted[0], _omitted[1], _omitted[2], _omitted[3]);
+                return (new List<TestResult>(_rows), counts.Total == 0 ? null : counts);
+            }
         }
     }
 
@@ -877,7 +915,7 @@ public sealed class CycleRunner
     /// <param name="countPasses">Seq. No. 按阶段计次（见 <see cref="PowerCyclePlan.CountPassesPerPhase"/>）；false 时写轮次。</param>
     private async Task<(int Passes, bool FirstPassComplete, bool EntryComplete, bool PrepareComplete)> RunPhaseAsync(CycleStation station, int round, int totalRounds, PowerCyclePhase phase,
         Dictionary<CycleStage, List<TestItemDefinition>> lists, bool runPrepare, bool countPasses, Stopwatch clock, TimeSpan deadline, CancellationToken phaseEnd, double scale,
-        CycleOptions options, FigKeyLog log, int[] counts, List<TestResult> stationResultList, TestContext? figKey, CancellationToken ct)
+        CycleOptions options, FigKeyLog log, int[] counts, StationResultBuffer stationResultList, TestContext? figKey, CancellationToken ct)
     {
         // 阶段结束：到达驻留截止时刻，或测试/休眠切换信号已切走（deadline 为 MaxValue 时只看信号）。
         // phaseEnd 不取消正在执行的步骤，只是不再开始新的步骤、遍数和等待。
@@ -903,6 +941,17 @@ public sealed class CycleRunner
         async Task<bool> RunListAsync(CycleStage stage)
         {
             var sharedBench = station.Hub.SharedBench;
+            // 每遍独立创建普通序列上下文，保留遍内计数和版本，避免上一遍残值污染。
+            var context = figKey ?? new TestContext
+            {
+                Hub = station.Hub, StationIndex = station.Index, Profile = _profile, Project = _project,
+                Log = e => Log?.Invoke(e, station.Index),
+                Run = new RunRecord { ProductId = _profile.Id, ProductName = _profile.DisplayName,
+                    Mode = RunMode.DvPvAuto, TestKind = nameof(TestKind.DV), Simulated = station.Hub.Simulated },
+                InPowerCycle = true,
+                SweepRestoreVoltage = phase.Work && phase.ApplySupply && _psu is not null &&
+                    ReferenceEquals(sharedBench?.PowerSupply, _psu) && phase.Voltage > 0 ? phase.Voltage : null
+            };
             // 继电器状态完全按脚本走：分组结束 / 每遍序列结束都不再自动复位 IO 继电器
             IDisposable? groupLock = null;
             var groupLockKind = SharedInstrumentLockKind.None;
@@ -932,7 +981,7 @@ public sealed class CycleRunner
                     }
                     syncedGroup = itemGroup;
 
-                    var requiredKind = sharedBench is not null && !station.Hub.Simulated
+                    var requiredKind = sharedBench is not null && !station.Hub.Simulated && item.Executor != "instrument.current"
                         ? SharedBenchCoordinator.GetGroupLockKind(item)
                         : SharedInstrumentLockKind.None;
                     if (requiredKind != SharedInstrumentLockKind.None)
@@ -958,9 +1007,8 @@ public sealed class CycleRunner
                     }
 
                     ItemStarted?.Invoke(station.Index, item, stage);
-                    var result = figKey is not null
-                        ? await ScriptDebugRunner.RunAsync(figKey, _registry, item.Clone(), ct).ConfigureAwait(false)
-                        : await ScriptDebugRunner.RunAsync(station.Hub, _registry, _profile, _project, item.Clone(), e => Log?.Invoke(e, station.Index), ct).ConfigureAwait(false);
+                    var result = await ScriptDebugRunner.RunAsync(context, _registry, item.Clone(), ct).ConfigureAwait(false);
+                    if (TestContext.MissingRequiredMeasurement(item, result)) counts[4]++;
                     var stuckStep = station.Hub.TryGetUnstoppedStep(out var stuckDesc);
                     if (stuckStep && groupLock is not null)
                     {
@@ -974,9 +1022,9 @@ public sealed class CycleRunner
                         // 循环只保留失败信号，逐项明细已写到运行日志。
                         if (figKey.Run.Results.Count == 0) figKey.Run.Results.Add(result);
                     }
-                    if (result.Status == TestStatus.Aborted)
+                    if (result.Status == TestStatus.Aborted && ct.IsCancellationRequested)
                     {
-                        RecordStationResult(stationResultList, result);
+                        stationResultList.Add(result);
                         ct.ThrowIfCancellationRequested();
                     }
                     var env = options.Environment?.Invoke() ?? EnvironmentReading.Missing;
@@ -987,12 +1035,14 @@ public sealed class CycleRunner
                     var stepTime = DateTime.Now;
                     log.WriteStepResult(stepTime, env, station, round, function, item, result, countPasses ? seqNo : null);
                     CountStep(counts, result.Status);
-                    RecordStationResult(stationResultList, result);
+                    stationResultList.Add(result);
                     Log?.Invoke(new LogEntry(DateTime.Now, item.Id, TestEngine.StatusLevel(result.Status),
                         $"[{phase.Step} {CycleSequences.FunctionName(stage)}] {item.Name}: {TestEngine.StatusText(result.Status)}  {result.Message}"), station.Index);
                     ItemFinished?.Invoke(station.Index, item, result, stage);
                     if (stuckStep)
                         throw new TestSetupException($"{station.Module}: step {stuckDesc} did not stop after cancellation and still owns the station devices; aborting to prevent concurrent device access.");
+                    if (item.Executor == "instrument.current" && result.Status == TestStatus.Error)
+                        throw new TestSetupException($"{station.Module}: current sweep error: {result.Message}");
                     if (result.Status is TestStatus.Fail or TestStatus.Error &&
                         (SharedBenchCoordinator.IsSharedPowerStep(item) || (figKey is not null && FigKeyRun.ShouldStop(item, result))))
                         throw new TestSetupException($"{station.Module} \"{item.Name}\" failed: {result.Message}");

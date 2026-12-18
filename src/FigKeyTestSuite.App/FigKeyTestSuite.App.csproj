@@ -21,6 +21,10 @@
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
     </Content>
     <!-- 台架配置（酷翼 161 台架包）随软件输出到 profiles\；安装包对 profiles 只在文件不存在时写入 -->
+    <!-- AI 接口（MCP）配套的技能说明（SKILL.md），AI 接口窗口可一键安装到用户的 skills 目录 -->
+    <Content Include="ai\**\*.md">
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </Content>
     <Content Include="bench\**\*.json">
       <Link>profiles\%(RecursiveDir)%(Filename)%(Extension)</Link>
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
@@ -46,7 +50,7 @@
     <RootNamespace>FigKeyTestSuite.App</RootNamespace>
     <Product>FigKey Test Suite</Product>
     <AssemblyTitle>FigKey Test Suite</AssemblyTitle>
-    <Version>1.2.25</Version>
+    <Version>1.2.30</Version>
   </PropertyGroup>
 
 </Project>

@@ -1,0 +1,913 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>FigKey Test Suite 全部步骤与硬件操作详解 (v1.2.26)</title>
+<style>
+  *,*::before,*::after{box-sizing:border-box}
+  html,body{margin:0;padding:0;background:var(--background,#f8fafc);color:var(--foreground,#0f172a);font:13.5px/1.6 var(--font-sans,"Microsoft YaHei UI","PingFang SC","Noto Sans SC",system-ui,-apple-system,sans-serif);-webkit-font-smoothing:antialiased}
+    .fk-wrap{max-width:1380px;margin:0 auto;padding:24px 28px 56px}
+  @media (max-width:640px){.fk-wrap{padding:14px 12px 36px}}
+  @media (prefers-color-scheme:dark){
+    html:not([data-theme="light"]){
+      color-scheme:dark;
+      --background:#0b1120;--foreground:#e2e8f0;--card:#111827;--card-foreground:#e2e8f0;
+      --primary:#60a5fa;--primary-foreground:#0b1120;--secondary:#1e293b;--secondary-foreground:#e2e8f0;
+      --muted:#1e293b;--muted-foreground:#94a3b8;--accent:#334155;--accent-foreground:#f8fafc;
+      --destructive:#f87171;--border:#1f2937;--input:#334155;--ring:#60a5fa;
+      --chart-1:#60a5fa;--chart-2:#4ade80;--chart-4:#fbbf24;
+    }
+  }
+  html[data-theme="dark"]{
+    color-scheme:dark;
+    --background:#0b1120;--foreground:#e2e8f0;--card:#111827;--card-foreground:#e2e8f0;
+    --primary:#60a5fa;--primary-foreground:#0b1120;--secondary:#1e293b;--secondary-foreground:#e2e8f0;
+    --muted:#1e293b;--muted-foreground:#94a3b8;--accent:#334155;--accent-foreground:#f8fafc;
+    --destructive:#f87171;--border:#1f2937;--input:#334155;--ring:#60a5fa;
+    --chart-1:#60a5fa;--chart-2:#4ade80;--chart-4:#fbbf24;
+  }
+  html[data-theme="light"]{color-scheme:light}
+  /* Header */
+  .fk-hero{padding:18px 20px;border-radius:var(--radius,10px);background:var(--card,#ffffff);border:1px solid var(--border,#e2e8f0);margin-bottom:14px}
+  .fk-hero-top{display:flex;flex-wrap:wrap;align-items:baseline;justify-content:space-between;gap:8px;margin-bottom:6px}
+  .fk-title{margin:0;font-size:19px;font-weight:700;letter-spacing:-0.01em;color:var(--card-foreground,#0f172a)}
+  .fk-badge-ver{display:inline-block;padding:2px 8px;border-radius:999px;font:600 11.5px var(--font-mono,Consolas,monospace);background:var(--secondary,#e2e8f0);color:var(--secondary-foreground,#1e293b)}
+  .fk-sub{margin:0 0 12px;font-size:12.5px;color:var(--muted-foreground,#475569)}
+  /* Stats */
+  .fk-stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(128px,1fr));gap:8px}
+  .fk-stat{padding:12px 16px;border-radius:var(--radius,8px);background:var(--muted,#f1f5f9);border:1px solid var(--border,#e2e8f0)}
+  .fk-stat-num{font-size:20px;font-weight:700;line-height:1.2;color:var(--primary,#1d4ed8);font-variant-numeric:tabular-nums}
+  .fk-stat-lbl{font-size:11.5px;color:var(--muted-foreground,#475569);margin-top:2px}
+  /* Controls */
+  .fk-controls{padding:16px 18px;border-radius:var(--radius,10px);background:var(--card,#ffffff);border:1px solid var(--border,#e2e8f0);margin-bottom:14px;display:flex;flex-direction:column;gap:10px}
+  .fk-search-row{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
+  .fk-search{flex:1 1 260px;height:34px;padding:0 12px;border-radius:var(--radius,6px);border:1px solid var(--input,#cbd5e1);background:var(--background,#f8fafc);color:var(--foreground,#0f172a);font:13px var(--font-sans,"Microsoft YaHei UI",system-ui,sans-serif);outline:none}
+  .fk-search:focus{border-color:var(--ring,#2563eb);box-shadow:0 0 0 2px color-mix(in srgb,var(--ring,#2563eb) 22%,transparent)}
+  .fk-select{height:34px;padding:0 10px;border-radius:var(--radius,6px);border:1px solid var(--input,#cbd5e1);background:var(--background,#f8fafc);color:var(--foreground,#0f172a);font:12.5px var(--font-sans,"Microsoft YaHei UI",system-ui,sans-serif);cursor:pointer}
+  .fk-btn{height:34px;padding:0 12px;border-radius:var(--radius,6px);border:1px solid var(--border,#cbd5e1);background:var(--secondary,#f1f5f9);color:var(--secondary-foreground,#0f172a);font:12.5px var(--font-sans,"Microsoft YaHei UI",system-ui,sans-serif);cursor:pointer;white-space:nowrap}
+  .fk-btn:hover{background:var(--accent,#e2e8f0);color:var(--accent-foreground,#0f172a)}
+  .fk-tabs{display:flex;flex-wrap:wrap;gap:6px}
+  .fk-tab{padding:5px 11px;border-radius:999px;border:1px solid var(--border,#cbd5e1);background:transparent;color:var(--muted-foreground,#475569);font:500 12px var(--font-sans,"Microsoft YaHei UI",system-ui,sans-serif);cursor:pointer;transition:background .12s,color .12s,border-color .12s}
+  .fk-tab:hover{background:var(--accent,#e2e8f0);color:var(--accent-foreground,#0f172a)}
+  .fk-tab.active{background:var(--primary,#1d4ed8);color:var(--primary-foreground,#ffffff);border-color:var(--primary,#1d4ed8)}
+  .fk-meta-row{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:8px;font-size:12px;color:var(--muted-foreground,#475569)}
+  /* Groups */
+  .fk-group{margin-bottom:16px}
+  .fk-group-hdr{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:8px 2px 6px;border-bottom:2px solid var(--border,#e2e8f0);margin-bottom:8px}
+  .fk-group-title{margin:0;font-size:15px;font-weight:700;color:var(--foreground,#0f172a)}
+  .fk-group-cnt{font-size:11.5px;color:var(--muted-foreground,#64748b);font-variant-numeric:tabular-nums}
+  /* Table */
+  .fk-tbl-wrap{overflow-x:auto;border:1px solid var(--border,#e2e8f0);border-radius:var(--radius,8px);background:var(--card,#ffffff)}
+  table.fk-tbl{width:100%;border-collapse:collapse;font-size:12.5px;min-width:720px}
+  .fk-tbl th{background:var(--muted,#f1f5f9);color:var(--foreground,#0f172a);font-weight:600;text-align:left;padding:8px 10px;border-bottom:1px solid var(--border,#e2e8f0);white-space:nowrap}
+  .fk-tbl td{padding:8px 10px;border-bottom:1px solid var(--border,#e2e8f0);vertical-align:top;color:var(--card-foreground,#0f172a)}
+  .fk-tbl tbody tr:last-child td{border-bottom:0}
+  .fk-tbl tbody tr:hover{background:color-mix(in srgb,var(--accent,#e2e8f0) 40%,transparent)}
+  .fk-name{font-family:var(--font-mono,Consolas,"Cascadia Mono",monospace);font-weight:700;font-size:12.5px;color:var(--primary,#1d4ed8);word-break:break-word}
+  .fk-alias{font-family:var(--font-mono,Consolas,monospace);font-size:11px;color:var(--muted-foreground,#64748b);margin-top:3px;word-break:break-word}
+  .fk-code{font-family:var(--font-mono,Consolas,"Cascadia Mono",monospace);font-size:11.5px;background:var(--muted,#f1f5f9);color:var(--foreground,#0f172a);padding:2px 5px;border-radius:4px;word-break:break-all;display:inline-block;margin:1px 0}
+  .fk-tags{display:flex;flex-wrap:wrap;gap:4px;margin-top:4px}
+  .fk-tag{display:inline-block;padding:1px 6px;border-radius:4px;font-size:10.5px;font-weight:600;line-height:1.45;border:1px solid transparent}
+  .fk-tag-hw{background:color-mix(in srgb,var(--chart-1,#2563eb) 14%,transparent);color:var(--chart-1,#1d4ed8);border-color:color-mix(in srgb,var(--chart-1,#2563eb) 32%,transparent)}
+  .fk-tag-meas{background:color-mix(in srgb,var(--chart-2,#16a34a) 14%,transparent);color:var(--chart-2,#15803d);border-color:color-mix(in srgb,var(--chart-2,#16a34a) 32%,transparent)}
+  .fk-tag-flow{background:var(--secondary,#f1f5f9);color:var(--secondary-foreground,#334155);border-color:var(--border,#cbd5e1)}
+  .fk-tag-warn{background:color-mix(in srgb,var(--chart-4,#d97706) 15%,transparent);color:var(--chart-4,#b45309);border-color:color-mix(in srgb,var(--chart-4,#d97706) 35%,transparent)}
+  .fk-tag-unsup{background:color-mix(in srgb,var(--destructive,#dc2626) 13%,transparent);color:var(--destructive,#b91c1c);border-color:color-mix(in srgb,var(--destructive,#dc2626) 32%,transparent)}
+  .fk-detail{margin-top:4px;font-size:11.5px;color:var(--muted-foreground,#475569)}
+  .fk-copy{border:1px solid var(--border,#cbd5e1);background:var(--background,#f8fafc);color:var(--muted-foreground,#475569);border-radius:4px;font-size:10.5px;padding:1px 5px;cursor:pointer;margin-left:4px;vertical-align:middle}
+  .fk-copy:hover{background:var(--accent,#e2e8f0);color:var(--accent-foreground,#0f172a)}
+  mark.fk-hl{background:color-mix(in srgb,var(--chart-4,#f59e0b) 35%,transparent);color:inherit;padding:0 1px;border-radius:2px}
+  /* Reference cards */
+  .fk-ref-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(300px,1fr));gap:12px;margin-top:8px}
+  .fk-sub code,.fk-meta-row code,.fk-foot code{font-family:var(--font-mono,Consolas,"Cascadia Mono",monospace);font-size:0.92em;background:var(--muted,#f1f5f9);color:var(--foreground,#0f172a);padding:1px 4px;border-radius:4px}
+  .fk-ref-card{padding:16px 18px;border-radius:var(--radius,8px);background:var(--card,#ffffff);border:1px solid var(--border,#e2e8f0)}
+  .fk-ref-card h4{margin:0 0 8px;font-size:13.5px;color:var(--card-foreground,#0f172a)}
+  .fk-pre{margin:6px 0 0;padding:10px 12px;border-radius:6px;background:var(--muted,#f1f5f9);color:var(--foreground,#0f172a);font:11.5px/1.55 var(--font-mono,Consolas,monospace);overflow-x:auto;white-space:pre}
+  .fk-empty{padding:36px 16px;text-align:center;border:1px dashed var(--border,#cbd5e1);border-radius:var(--radius,8px);color:var(--muted-foreground,#64748b);background:var(--card,#ffffff)}
+  .fk-foot{margin-top:16px;padding:10px 2px;font-size:11.5px;color:var(--muted-foreground,#64748b);border-top:1px solid var(--border,#e2e8f0)}
+  @media print{
+    html,html[data-theme="dark"],html:not([data-theme="light"]){
+      color-scheme:light!important;
+      --background:#fff!important;--foreground:#0f172a!important;--card:#fff!important;--card-foreground:#0f172a!important;
+      --primary:#1d4ed8!important;--primary-foreground:#fff!important;--secondary:#f1f5f9!important;--secondary-foreground:#1e293b!important;
+      --muted:#f1f5f9!important;--muted-foreground:#475569!important;--accent:#e2e8f0!important;--accent-foreground:#0f172a!important;
+      --destructive:#b91c1c!important;--border:#cbd5e1!important;--input:#cbd5e1!important;
+      --chart-1:#1d4ed8!important;--chart-2:#15803d!important;--chart-4:#b45309!important;
+    }
+    html,body{background:#fff!important;color:#0f172a!important}
+    .fk-wrap{max-width:none;padding:0}
+    .fk-controls,.fk-copy{display:none!important}
+    .fk-tbl-wrap{overflow:visible}
+    table.fk-tbl{min-width:0;font-size:10.5px}
+    .fk-group{break-inside:avoid-page}
+  }
+</style>
+</head>
+<body>
+<div class="fk-wrap">
+  <section class="fk-hero">
+    <div class="fk-hero-top">
+      <h1 class="fk-title">FigKey Test Suite 全部步骤与硬件操作详解</h1>
+      <span class="fk-badge-ver">v1.2.26 · 源码同步</span>
+    </div>
+    <p class="fk-sub">汇总上位机全部可执行步骤类型、硬件操作指令、板卡/配置文件语法、判定表换算标签与 AI（MCP）工具。全部说明严格对照 <code>FigKeyTestSuite.Core</code> 与 <code>FigKeyTestSuite.App</code> 源码。</p>
+    <div class="fk-stats" id="stats"></div>
+  </section>
+
+  <section class="fk-controls">
+    <div class="fk-search-row">
+      <input class="fk-search" id="q" type="search" placeholder="搜索步骤名、别名、硬件设备、信号名、SCPI/UDS、中文说明…">
+      <select class="fk-select" id="kindFilter" aria-label="按性质筛选">
+        <option value="all">全部性质</option>
+        <option value="hw">仅看硬件控制/切换</option>
+        <option value="meas">仅看采集/测量/通信</option>
+        <option value="flow">仅看流程/逻辑/判定</option>
+        <option value="warn">仅看需注意/仅仿真/未支持</option>
+      </select>
+      <button class="fk-btn" id="resetBtn" type="button">重置筛选</button>
+      <button class="fk-btn" id="themeBtn" type="button" title="切换浅色/深色主题">切换主题</button>
+      <button class="fk-btn" id="printBtn" type="button" title="打印或另存为 PDF">打印 / PDF</button>
+    </div>
+    <div class="fk-tabs" id="tabs"></div>
+    <div class="fk-meta-row">
+      <span id="countText">加载中…</span>
+      <span>提示：点击示例旁 <code>复制</code> 可直接复制命令；<code>-T/_T/ON</code> 表示接通，<code>-F/_F/OFF</code> 表示断开。</span>
+    </div>
+  </section>
+
+  <main id="content"></main>
+
+  <footer class="fk-foot">
+    数据来源：<code>ExcelScript.Original.cs</code>、<code>ScriptCan.cs</code>、<code>ScriptExecutors.cs</code>、<code>ScriptLabViewExecutor*.cs</code>、<code>Cmw100Step.cs</code>、<code>RigolDsg815LfStep.cs</code>、<code>LegacyCameraTiming.cs</code>、<code>FigKeySteps.cs</code>、<code>FigKeyRsuSession.cs</code>、<code>FigKeyCanChannel.cs</code>、<code>FigKeySwitchSession.cs</code>、<code>HostExecutors.cs</code>、<code>UdsExecutors.cs</code>、<code>RsuChassis.cs</code>、<code>RsuIoConfig.cs</code>、<code>AppMcpTools.cs</code>。
+  </footer>
+</div>
+
+<script>
+const SYSTEMS = [
+  { id: 'all', label: '全部体系' },
+  { id: 'lv', label: '原台架 Excel / LabVIEW' },
+  { id: 'relay', label: 'ADO / Relay 硬件信号' },
+  { id: 'figkey', label: 'FigKey 序列 (script.figkey)' },
+  { id: 'exec', label: '内置核心执行器' },
+  { id: 'hwref', label: '板卡 / 配置 / 判定规则' },
+  { id: 'mcp', label: 'AI 接口 (MCP 工具)' }
+];
+
+// kind: hw(控制/输出), meas(采集/读/通信), flow(流程/逻辑), warn(受限/仅仿真), unsup(未支持)
+const ITEMS = [
+  // ================= 1. 原台架 Excel / LabVIEW：延时与流程 =================
+  { s:'lv', g:'1. 原台架 · 延时与流程控制', n:'Wait', a:'Wait_N / Delay_Nms / Delay_Ns', k:'flow', hw:'无（纯上位机定时器）',
+    fmt:'Wait_500 或 500 或 2s 或 500ms', ex:'Wait_500',
+    desc:'延时等待指定时长，等待期间可响应「停止」立即中止。',
+    note:'LabVIEW 兼容模式下，裸数字（如 500）与不带单位的 Wait_500 均按毫秒处理；写 s / sec 按秒，写 ms 按毫秒。' },
+  { s:'lv', g:'1. 原台架 · 延时与流程控制', n:'Empty', a:'Empty1 / Empty*', k:'flow', hw:'无',
+    fmt:'留空或占位说明', ex:'Empty',
+    desc:'空操作 / 占位刷新步骤，直接返回 PASS。',
+    note:'用于兼容原 LabVIEW 脚本中的空行占位。' },
+  { s:'lv', g:'1. 原台架 · 延时与流程控制', n:'TestStop', a:'', k:'hw', hw:'CAN / LIN 通道（本工位）',
+    fmt:'留空或任意标签', ex:'TestStop',
+    desc:'停止本工位所有周期发送的 CAN 报文并关闭脚本 LIN 通道，随后记为 PASS。',
+    note:'多工位共享电源调压时，已停在 TestStop 的工位不再被其他工位等待。' },
+  { s:'lv', g:'1. 原台架 · 延时与流程控制', n:'RTC', a:'', k:'meas', hw:'无（依赖前置 UDS 采样）',
+    fmt:'RTC_Result（上下限填秒数）', ex:'RTC_Result',
+    desc:'计算本工位此前两次 RTC_TIME_ReS（tag=RTC_S）读数的时间差（秒），跨小时自动 +3600 s，并按上下限判定。',
+    note:'实机执行前必须先有至少两次 RTC 采样，否则报缺前置数据。' },
+
+  // ================= 2. 原台架 Excel / LabVIEW：电源、电流、电压、模拟量 =================
+  { s:'lv', g:'2. 原台架 · 电源、电流与模拟量', n:'Power', a:'', k:'hw', hw:'程控电源（如 IT6726C / VISA SCPI）',
+    fmt:'目标电压值（V，非负实数）', ex:'14',
+    desc:'设置程控电源输出电压并回读确认是否稳定在容差范围内。',
+    note:'多工位共用同一台电源时为集合点：所有仍在运行的工位到达后统一调压一次。BUB_Sleep_8V / BUB_Sleep_N 分组实机调压后额外等待 500 ms。' },
+  { s:'lv', g:'2. 原台架 · 电源、电流与模拟量', n:'Current_N', a:'Current_N1 / Current_N2', k:'meas', hw:'LXI_AI DC / 电源回读 / RSU 矩阵 + 万用表',
+    fmt:'I_CurrentN（上下限通常 A）', ex:'I_CurrentN',
+    desc:'测量工作电流。优先走 LXI_AI DC（W_Current 通道 × 10）；其次走 DMC 电源电流回读；启用 RSU 时先切通 Current_N_T 再读万用表/电源。',
+    note:'只记录判定用电流一行，原始电压写在结果说明里，避免休眠/循环刷屏。' },
+  { s:'lv', g:'2. 原台架 · 电源、电流与模拟量', n:'Current_Q', a:'Current_Q1 / Current_Q2', k:'meas', hw:'LXI_AI DC / RSU 矩阵 + 万用表',
+    fmt:'I_CurrentQ（上下限通常 mA）', ex:'I_CurrentQ',
+    desc:'测量静态/休眠电流。LXI_AI DC 模式读 S_Current 通道 × 10；启用 RSU 时先切通 Current_Q_T 再读万用表/电源。',
+    note:'IO 切换模式进入休眠阶段后会按脚本连续循环执行此步骤。' },
+  { s:'lv', g:'2. 原台架 · 电源、电流与模拟量', n:'Voltage', a:'DMM_DC', k:'meas', hw:'RSU AI45（可选先切矩阵/负载/DIO）',
+    fmt:'信号名（如 VBAT），留空找 Voltage', ex:'VBAT',
+    desc:'读取直流电压或工程量。若 RsuIo.ini 配了同名 AI 通道则按「原始电压 × 倍率 + 偏移」换算；否则默认读 AI45-1 的「Module 号」通道。',
+    note:'若该信号同时配了矩阵/负载/DIO 点位，会先切换再采集；只配了 AI 通道时不切换。' },
+  { s:'lv', g:'2. 原台架 · 电源、电流与模拟量', n:'LXI_AI', a:'DMM_AC', k:'meas', hw:'LXI_AI 原生采集卡（按 LXI_AIConfig）',
+    fmt:'DC_* / USB_* / PPS* / 音频信号名', ex:'SPK_FL',
+    desc:'多用途模拟量与音频采集，按命令前缀自动选配置：DC_*/USB_* 走 DC（直流电压）；PPS* 走 PPS（周期 T 与占空比 DUTY）；其余走 Speak（FFT 分析 F/RMS/SINAD/THD）。',
+    note:'判定规则来自 AI_Jugde_F 表；支持 | 拆分多指标、多上下限与单位。PPS 首次读到 0 会延迟 250 ms 重采一次。' },
+  { s:'lv', g:'2. 原台架 · 电源、电流与模拟量', n:'AO', a:'', k:'hw', hw:'RSU AO15（可选同名 AI45 回读）',
+    fmt:'信号名|电压(V) 或 信号名', ex:'VREF|3.3',
+    desc:'将本 Module 指定信号的 AO15 通道设为目标电压（0–10 V）；省略电压时输出 RsuIo.ini 配置的接通电压。',
+    note:'若步骤行写了上下限且同名信号配了 AI45 通道，输出后等待 50 ms 回读并按工程值判定；缺 5U.ini 板卡配置时一帧都不发。' },
+
+  // ================= 3. 原台架 Excel / LabVIEW：继电器 / DIO / PWM =================
+  { s:'lv', g:'3. 原台架 · 继电器、DIO 与 PWM', n:'ADO', a:'Relay', k:'hw', hw:'DMC-DIO48（串口）或 RSU 机箱（矩阵/负载/DIO/AO）',
+    fmt:'信号名-T / 信号名-F / _T / _F / ON / OFF', ex:'KL30-T',
+    desc:'切换逻辑继电器、数字输出或模拟开关。配置了 DMC 时优先处理 Sleep-T、RF-T、CAN 继电器、KL30/IGON 及内置命名 ADO；否则走 RSU（Configure.ini 矩阵 + RsuIo.ini 负载/DIO/AO 同步切换）。',
+    note:'一个信号可同时绑定多个通道（可跨矩阵与负载/DIO/AO 卡）。实机下缺少映射或 5U.ini 槽位时拒绝执行且一帧不发。具体信号表见「ADO / Relay 硬件信号」页签。' },
+  { s:'lv', g:'3. 原台架 · 继电器、DIO 与 PWM', n:'PWM', a:'', k:'hw', hw:'DMC PWM 输出 或 RSU PWMO45 + PWMI45',
+    fmt:'频率(Hz)|占空比(%)[|信号名]', ex:'200|50',
+    desc:'输出指定频率与占空比的 PWM 波形。DMC 路径直接输出；RSU 路径按 RsuIo.ini 中对应信号（默认 PWM）的 PWMO45 输出，配了 PWMI45 时等待稳定后回读判定。',
+    note:'回读频率默认容差 ±10%（可用行上下限覆盖）；占空比容差固定 ±5 个百分点。未配 PWMI45 时仅输出不判定（若写了上下限则跳过防误判）。' },
+
+  // ================= 4. 原台架 Excel / LabVIEW：CAN / CAN FD / DBC =================
+  { s:'lv', g:'4. 原台架 · CAN / CAN FD / DBC', n:'CAN1..CAN8', a:'CAN', k:'meas', hw:'FKVCI / PCAN CAN 卡通道 1~8',
+    fmt:'字典指令名 或 直接帧 0x123:01 02 …', ex:'0x123:11 22 33 44',
+    desc:'发送经典 CAN（最多 8 字节）报文，若字典或指令带期望响应则等待并校验。省略通道号时默认 CAN1。',
+    note:'可附加 _Cyc1.._Cyc5（周期发送，周期由系统设置 Cyc1T..Cyc5T 决定）与 _Judge_F / _Judge_S（按判定表解析响应）。' },
+  { s:'lv', g:'4. 原台架 · CAN / CAN FD / DBC', n:'CANFD1..CANFD8', a:'CANFD', k:'meas', hw:'FKVCI / PCAN CAN FD 通道 1~8',
+    fmt:'字典指令名 或 直接帧（最多 64 字节）', ex:'CANFD2_Cyc1',
+    desc:'发送 CAN FD（无 BRS 加速）报文；同样支持 _Cyc1.._Cyc5 周期发送及 _Judge_F / _Judge_S 判定。',
+    note:'字典中 Request 为空而 Respond 为帧时，自动作为“只收不发”监听帧处理。' },
+  { s:'lv', g:'4. 原台架 · CAN / CAN FD / DBC', n:'CANFDB1..CANFDB8', a:'CANFDB', k:'meas', hw:'FKVCI / PCAN CAN FD+BRS 通道 1~8',
+    fmt:'字典指令名 或 直接帧', ex:'CANFDB1_Judge_F',
+    desc:'发送 CAN FD + BRS（数据段比特率切换加速）报文；支持周期发送与 _Judge_F / _Judge_S（兼容 Jugde 拼法）。',
+    note:'若写 Keep 表示保持通道/周期；含 %nS 占位符的帧在实机模式会被拒绝。' },
+  { s:'lv', g:'4. 原台架 · CAN / CAN FD / DBC', n:'CAN_CycOff', a:'CAN_CycOff1..CAN_CycOff8', k:'hw', hw:'FKVCI / CAN 卡 / UDS / DoIP',
+    fmt:'留空', ex:'CAN_CycOff',
+    desc:'停止周期发送的 CAN 报文。带数字后缀仅停指定通道；无后缀（channel=0）会停止全部通道并同步释放 UDS / DoIP / FKVCI 设备，使 ECU 能正常休眠。',
+    note:'Sleep 表与 CurrentQ 前必须执行无后缀 CAN_CycOff。' },
+  { s:'lv', g:'4. 原台架 · CAN / CAN FD / DBC', n:'CAN 别名集合', a:'ACAN / BCANFDB / CAN3_W / CANFDB3_RTC / CANFDB1_CO', k:'meas', hw:'FKVCI CAN 通道 1~3',
+    fmt:'字典指令名', ex:'CANFDB3_RTC',
+    desc:'原台架历史别名：ACAN→CAN1 经典；BCANFDB→CAN2 FD+BRS；CAN3_W→CAN3 经典；CANFDB3_RTC→CAN3 FD+BRS（带 RTC 同步标记）；CANFDB1_CO→CAN1 FD+BRS。',
+    note:'仅在 LabVIEW 兼容模式下识别。' },
+  { s:'lv', g:'4. 原台架 · CAN / CAN FD / DBC', n:'CANDBC', a:'', k:'meas', hw:'CAN 总线（按台架 dbc.canChannel）',
+    fmt:'0x报文ID:信号1&信号2', ex:'0x302:SocTemp',
+    desc:'在 CAN 总线上等待指定 ID 报文，按 DBC 定义解码一个或多个信号（支持多路复用 Multiplexor），并对每个信号应用步骤行上的上下限判定。',
+    note:'未配置 DBC 时仅内置 0x302:SocTemp（startBit=16, len=8, unsigned, offset=-40 ℃）兜底。' },
+
+  // ================= 5. 原台架 Excel / LabVIEW：UDS 诊断 =================
+  { s:'lv', g:'5. 原台架 · UDS 诊断', n:'UDS_Int', a:'', k:'hw', hw:'DCAN(U) 诊断通道（FKVCI）',
+    fmt:'留空或标签', ex:'UDS_Int',
+    desc:'初始化并打开本工位的 DCAN(U) 诊断路由（需已在台架硬件配置中导入）。',
+    note:'未配置 DCAN(U) 时加载阶段即标为缺资料。' },
+  { s:'lv', g:'5. 原台架 · UDS 诊断', n:'UDS', a:'UDS_Judge_F / UDS_Judge_S / UDS_Jugde_F / UDS_Jugde_S', k:'meas', hw:'DCAN(U) 诊断通道',
+    fmt:'DCAN(U)::指令名（查 CAN-Diag）', ex:'DCAN(U)::Read_VIN',
+    desc:'走 DCAN(U) 节点发送 UDS 请求并校验肯定响应模板。带 _F / _S 后缀时额外按 CAN_Jugde_F（数值）或 CAN_Jugde_S（字符串/十六进制）判定。',
+    note:'31 03 例程查询收到字节 4 = 0x05（进行中）会自动轮询等待；第 7 列写 N|UDS 且请求为 31 01 时自动执行启动后循环查 31 03。支持 <...> 射频模板帧。' },
+  { s:'lv', g:'5. 原台架 · UDS 诊断', n:'UDS2 / UDS3 / UDS4…', a:'UDS2EOL / UDS2RTC / UDS2BT1..3 / UDS*_Judge_F/S', k:'meas', hw:'台架配置 DoCAN 节点 udsNodes.{N}',
+    fmt:'字典指令名', ex:'UDS2_Judge_F',
+    desc:'按节点号 N 发送 DoCAN UDS 诊断报文（支持 EOL / RTC / BT 变体后缀）。RTC 后缀标记启用时间同步；_F / _S 后缀关联判定表。',
+    note:'需在 Bench.json 中配置对应节点的 CAN 通道、ReqId、ResId 及帧参数。' },
+
+  // ================= 6. 原台架 Excel / LabVIEW：射频综测仪 CMW100 =================
+  { s:'lv', g:'6. 原台架 · 射频综测仪 (CMW100)', n:'VS_W', a:'', k:'hw', hw:'R&S CMW100（VISA / LXI）',
+    fmt:'标签|SCPI写指令（不含 ? 和 ;）', ex:'LTE_TX_INIT|INITiate:LTE:MEAS1:MEValuation',
+    desc:'向 CMW100 下发单条 ASCII SCPI 写指令并检查仪器错误队列。',
+    note:'WIFI_TEST 第 8 行 SOUCE_RF1_ON 会同步开启 GPRF 信号发生器；第 18 行 CH155 走专用重调频流程。' },
+  { s:'lv', g:'6. 原台架 · 射频综测仪 (CMW100)', n:'VS_D', a:'', k:'meas', hw:'R&S CMW100',
+    fmt:'标签|状态查询SCPI?（含 1 个 ?）', ex:'LTE_TX_STATE|FETCh:LTE:MEAS1:MEValuation:STATe?',
+    desc:'每 100 ms 轮询 CMW100 测量状态，直到返回 RDY（最长等待 12 秒）；若返回非 RUN/RDY 状态则报错。',
+    note:'常紧跟在 VS_W INITiate 之后、VS_R FETCh 之前。' },
+  { s:'lv', g:'6. 原台架 · 射频综测仪 (CMW100)', n:'VS_R', a:'', k:'meas', hw:'R&S CMW100',
+    fmt:'标签|查询SCPI?[|结果序号(从0起)]', ex:'V2X_TxPOW_1|FETCh:LTE:MEAS1:MEValuation:MODulation:AVERage?|17',
+    desc:'读取 CMW100 逗号分隔结果，先检查索引 0 的可靠性码，再取指定序号（默认 1）数值按步骤上下限判定。',
+    note:'WLAN MEValuation 若遇可靠性 8/71 或首测超限，自动 ABORt + INITiate 重捕获一次。可靠性 3/4/6/71 判为 FAIL 并给出排查提示。' },
+  { s:'lv', g:'6. 原台架 · 射频综测仪 (CMW100)', n:'VS_I', a:'', k:'unsup', hw:'R&S CMW100（未实现）',
+    fmt:'—', ex:'VS_I',
+    desc:'实测工作簿中出现过的旧类型名，当前代码仅支持 VS_W / VS_D / VS_R。',
+    note:'加载时会被标记为 Unavailable（缺资料），默认不勾选。' },
+
+  // ================= 7. 原台架 Excel / LabVIEW：DSG815 信号源 & A2B =================
+  { s:'lv', g:'7. 原台架 · 信号源 (DSG815) 与 A2B', n:'LF', a:'', k:'hw', hw:'RIGOL DSG815（低频输出口）',
+    fmt:'固定写 LF', ex:'LF',
+    desc:'先查 *IDN? 校验仪器型号，再确认并设置 DSG815 低频输出为 SINE、1000 Hz、1 V、ON，并回读确认。',
+    note:'若当前已是该状态则跳过重复下发。' },
+  { s:'lv', g:'7. 原台架 · 信号源 (DSG815) 与 A2B', n:'AM', a:'', k:'hw', hw:'RIGOL DSG815（射频输出口，一分六共享）',
+    fmt:'留空或标签', ex:'AM',
+    desc:'关闭 FM，设置 DSG815 为 AM 990 kHz、-55 dBm、内调制 1900 Hz、调制度 80%，开启调制与 RF 输出。',
+    note:'多工位共享信号源，120 秒内相同设置不重复下发，防止输出瞬断打断其他工位调台。' },
+  { s:'lv', g:'7. 原台架 · 信号源 (DSG815) 与 A2B', n:'FM', a:'', k:'hw', hw:'RIGOL DSG815（射频输出口）',
+    fmt:'留空或标签', ex:'FM',
+    desc:'关闭 AM，设置 DSG815 为 FM -55 dBm、内调制 900 Hz、频偏 75 kHz，开启调制与 RF 输出（不改载波频率）。',
+    note:'通常需配合 FM_F 设定目标频点（如 87.5 / 108 MHz）。' },
+  { s:'lv', g:'7. 原台架 · 信号源 (DSG815) 与 A2B', n:'FM_F', a:'', k:'hw', hw:'RIGOL DSG815',
+    fmt:'载波频率（MHz，正实数）', ex:'98.5',
+    desc:'下发 :FREQ <MHz>MHz 并开启 :OUTP ON。',
+    note:'同频点在 120 秒缓存有效期内直接跳过不重发。' },
+  { s:'lv', g:'7. 原台架 · 信号源 (DSG815) 与 A2B', n:'RF_OFF', a:'', k:'hw', hw:'RIGOL DSG815',
+    fmt:'留空或标签', ex:'RF_OFF',
+    desc:'依次关闭 :OUTP OFF、:MOD:STAT OFF、:AM:STAT OFF、:FM:STAT OFF。',
+    note:'在 AM/FM/FM87/FM108 分组中，多工位会等全部运行工位到达后才统一关闭信号源。' },
+  { s:'lv', g:'7. 原台架 · 信号源 (DSG815) 与 A2B', n:'A2B', a:'', k:'meas', hw:'A2B 音频采集板（UDP 8080）',
+    fmt:'配置名（如 A2B1，查 A2BConfig）', ex:'A2B1',
+    desc:'UDP 握手 link?→linkpass，可选发 switch<X># 并等 2.5 s 锁相，发 start 采集 48 kHz 立体声 32-bit PCM（自动识别大小端），分析 F/RMS/SINAD/THD 四项后发 reset。',
+    note:'上下限与单位用 | 分隔对应 F|RMS|SINAD|THD。不同板卡可并行采集。' },
+
+  // ================= 8. 原台架 Excel / LabVIEW：LVDS / 触摸 / 相机 =================
+  { s:'lv', g:'8. 原台架 · LVDS 视频、触摸与相机', n:'LvdsConnect', a:'LvdsDisConnect', k:'hw', hw:'LVDS 采集卡 J1..J3（lvds_api.dll / native-worker）',
+    fmt:'LvdsConnect[0..2] 或 _0..2', ex:'LvdsConnect[0]',
+    desc:'按台架 LegacyLvdsCards[index] 的 serverIp / localIp 建立或断开 LVDS 采集卡连接（索引 0=J1, 1=J2, 2=J3）。',
+    note:'发布版统一通过独立 --native-worker 子进程调用原生 SDK，防止崩溃拖垮主界面。' },
+  { s:'lv', g:'8. 原台架 · LVDS 视频、触摸与相机', n:'LvdsStartComp', a:'', k:'hw', hw:'LVDS 采集卡（J1..J3，CH1..CH3）',
+    fmt:'标签[card_ch_interval_sx_ex_sy_ey_statRgb_ignRgb_thr]', ex:'FID[0_0_1000_0_1920_0_720_0000FF_000000_10]',
+    desc:'配置统计像素色、忽略色、比对区域与错像素阈值，启动该通道 PNG 截图与图像比对（ch 在脚本从 0 起，驱动转为 1..3）。',
+    note:'ABT 前缀默认先等 3 s 出图再抓参考帧；失败（如偶发 -37）自动停通道并至少重试 2 次，参数可在「高级参数」调整。' },
+  { s:'lv', g:'8. 原台架 · LVDS 视频、触摸与相机', n:'LvdsStopComp', a:'', k:'hw', hw:'LVDS 采集卡',
+    fmt:'标签[card_ch]（card/ch 均 0..2）', ex:'FID[0_0]',
+    desc:'停止指定 LVDS 采集卡通道的图像比对（返回 -32 未运行视作正常）。',
+    note:'同时清除该通道保存的自动重抓参考帧上下文。' },
+  { s:'lv', g:'8. 原台架 · LVDS 视频、触摸与相机', n:'LvdsResult', a:'', k:'meas', hw:'LVDS 采集卡',
+    fmt:'标签[card_ch]', ex:'FID[0_0]',
+    desc:'读取比对状态与错误记录数，支持指标：rgb_cnt_pixel / rgb_pixel_total、width、height、fps、ErrCount / count。',
+    note:'若首次仅因 rgb_cnt_pixel 不达标失败，重试时会自动停-启重抓一次参考帧并等待 1 s（高级参数可调）再读。' },
+  { s:'lv', g:'8. 原台架 · LVDS 视频、触摸与相机', n:'LvdsTouch', a:'', k:'hw', hw:'LVDS 触摸板（TCP 5555）',
+    fmt:'标签[card_ch]', ex:'Touch_CID[0_0]',
+    desc:'通过 TCP 5555 向 LVDS 板卡发送触摸触发报文并解析应答（bool，默认期望 1）。',
+    note:'超时 5 秒，收发原始报文记录在步骤 Raw 中。' },
+  { s:'lv', g:'8. 原台架 · LVDS 视频、触摸与相机', n:'LvdsGetPocVolt1', a:'LvdsGetPocVolt2', k:'meas', hw:'相机时序板 J5 / J6（TCP 5555）',
+    fmt:'留空或标签（单位默认 mV）', ex:'LvdsGetPocVolt1',
+    desc:'读取相机同轴供电（PoC）4 路电压：Volt1 读 J5（POC_Volt_1..4），Volt2 读 J6（POC_Volt_5..8）。',
+    note:'依赖台架 LegacyCameraTimingCards[4] / [5] 配置。' },
+  { s:'lv', g:'8. 原台架 · LVDS 视频、触摸与相机', n:'CameraPara', a:'', k:'hw', hw:'相机时序板 J5 / J6（TCP 5555）',
+    fmt:'867[68]CamSettingJ[56]_CH[12][card_ch_w_h_fps]', ex:'8678CamSettingJ5_CH1[4_0_1920_1080_60]',
+    desc:'先查询板卡版本，再下发视频时序配置并校验回显，最后发保存指令固化。',
+    note:'仅支持三种已验证时序：1920×1080@30、1920×1080@60、1920×2160@30。' },
+  { s:'lv', g:'8. 原台架 · LVDS 视频、触摸与相机', n:'LvdsOpen / LvdsPlay / LvdsStop / LvdsClose', a:'LvdsOpen1.. / Open / Play / Stop / Close', k:'hw', hw:'LVDS 采集卡（按 card=N）',
+    fmt:'留空或标签', ex:'LvdsOpen1',
+    desc:'新版/简化 LVDS 通道控制：打开、播放比对、停止整卡比对、断开释放。',
+    note:'与旧版 LvdsConnect[0..2] 相比，此系列按 Type 末尾数字 card=N 寻址。' },
+  { s:'lv', g:'8. 原台架 · LVDS 视频、触摸与相机', n:'LvdsGet', a:'', k:'meas', hw:'LVDS 采集卡',
+    fmt:'信号名（配合 ai_judges）', ex:'LvdsGet',
+    desc:'读取通道 0 的 Width / Height / FPS 时序指标并按 AI 判定表判定（无判定表时默认 FPS 58..62）。',
+    note:'需先通过 LvdsOpen* 建立连接。' },
+  { s:'lv', g:'8. 原台架 · LVDS 视频、触摸与相机', n:'SavePicture', a:'', k:'warn', hw:'LVDS 采集卡',
+    fmt:'保存路径或参数', ex:'SavePicture',
+    desc:'调用 LvdsCaptureImage 抓取当前画面保存。',
+    note:'若 Min/Max 写成 R/G/B（含 /）格式，实机模式会直接报错（lvds_api.dll 不支持像素 RGB 统计，仅仿真可用）。' },
+  { s:'lv', g:'8. 原台架 · LVDS 视频、触摸与相机', n:'Display / LvdsCap', a:'其他 Lvds* 未列举类型', k:'warn', hw:'无已验证实机接口',
+    fmt:'—', ex:'Display',
+    desc:'Display 与 LvdsCap 在原工作簿中可能出现，当前实机模式无已验证硬件接口，执行会报 TestSetupException（仅仿真返回 OK）。',
+    note:'屏幕查看请使用主界面「显示 → 屏幕采集显示」。' },
+
+  // ================= 9. 原台架 Excel / LabVIEW：LIN / SSH / 以太网 / TSN =================
+  { s:'lv', g:'9. 原台架 · LIN、SSH 与车载以太网', n:'LIN1..LIN4', a:'1LIN..4LIN', k:'hw', hw:'FKVCI LIN 通道 1~4（从节点模式）',
+    fmt:'字典指令名（需含响应帧）', ex:'LIN1',
+    desc:'实机模式下向已配置为 Slave（Master=false）的 FKVCI LIN 通道注册从节点应答帧（ID 0..0x3F，1..8 字节）。',
+    note:'裸 Type=LIN（无通道号）不被识别；实机下仅支持从节点应答登记，不发主节点帧。' },
+  { s:'lv', g:'9. 原台架 · LIN、SSH 与车载以太网', n:'LINClose', a:'', k:'hw', hw:'FKVCI LIN 通道',
+    fmt:'留空', ex:'LINClose',
+    desc:'关闭并释放本工位打开的脚本 LIN 通道。',
+    note:'休眠测试前通常与 CAN_CycOff 配合调用。' },
+  { s:'lv', g:'9. 原台架 · LIN、SSH 与车载以太网', n:'SSH1_Init / SSH1_W / SSH1_Stop', a:'SSH2_Init / SSH2_W / SSH2_Stop / SSH3_* / SSH4_*', k:'hw', hw:'以太网交换机 1~4 或 PC IP 1（TCP 22）',
+    fmt:'Init/Stop 留空；_W 填远端命令', ex:'SSH1_W',
+    desc:'SSH1→本工位交换机 IP，SSH2..4→Eth2..4SwitchIp。Init 建立连接，_W 执行命令，Stop 停止并断开。',
+    note:'密码通过本机环境变量 FIGKEY_LABVIEW_SSH_PASSWORD 提供，不保存在工程文件中。' },
+  { s:'lv', g:'9. 原台架 · LIN、SSH 与车载以太网', n:'EthP7 / EthP8 / Eth*', a:'Eth2 / EthTX / EthP5（不含 ETH_）', k:'meas', hw:'本机多网卡（ping -S 绑定源 IP）',
+    fmt:'含目标 IPv4（可带 -n / -c / -w）', ex:'ping 172.20.20.33 -n 3 -w 1000',
+    desc:'当命令包含 IPv4 地址时执行 ICMP Ping 连通性测试。EthP7（100M TX）与 EthP8（T1 VLAN）严格绑定本工位专属网卡，绝不借用其他工位网卡。',
+    note:'选源优先顺序：Module IP 配置的 TX/VLAN IP → 网卡名 DUT{n}TX / DUT{n}VLAN → 末段约定（231 / 241 / 191 / 221）→ 未认领普通网卡。' },
+  { s:'lv', g:'9. 原台架 · LIN、SSH 与车载以太网', n:'TSNS1 / TSNS2', a:'TSNS*', k:'hw', hw:'丰柯 T1 交换机（nwswitch_api.dll，TestIP_1/2）',
+    fmt:'标签（命令取 tsn_cmd，如 iperf3）', ex:'TSNS1',
+    desc:'向交换机端口下发异步打流命令（自动追加 --logfile /tmp/Module{N}_...txt），供后续 TSNR 读取。',
+    note:'下发期间自动暂停后台探活子进程并加全局交换机锁，避免额外 SSH 会话干扰 iperf3 吞吐。' },
+  { s:'lv', g:'9. 原台架 · LIN、SSH 与车载以太网', n:'TSNR1 / TSNR2', a:'TSNR*', k:'meas', hw:'丰柯 T1 交换机',
+    fmt:'标签（上下限通常为丢包率 %）', ex:'TSNR1',
+    desc:'下载对应 TSNS 槽位的远端 iperf3 日志，解析丢包率（%）按上下限判定，同时提取逐秒吞吐量（Mbps）推送到实时监视曲线。',
+    note:'必须先执行同槽位的 TSNS；原始日志完整保存在结果 Raw 中。' },
+  { s:'lv', g:'9. 原台架 · LIN、SSH 与车载以太网', n:'TSNB / ETH_Result / iperf* / PyT*', a:'Stop_Py / TX_iperf / PcieLog / BMC / DSSAD / Ethernet*', k:'warn', hw:'无已验证实机接口',
+    fmt:'—', ex:'ETH_Result',
+    desc:'原台架脚本中的占位/旧类型：实机模式统一抛出 TestSetupException（无已验证采集或完成接口）；仅仿真模式返回模拟值/OK。',
+    note:'其中不含 IP 的 Eth* 步骤也会落入此分支。' },
+
+  // ================= 二、ADO / Relay 常用硬件信号（DMC & 8676 FCT 实测） =================
+  { s:'relay', g:'ADO / Relay · 供电、休眠与射频开关', n:'KL30-T / KL30-F', a:'', k:'hw', hw:'DMC-DIO48 Kl30Channel',
+    fmt:'Type=ADO 或 Relay', ex:'KL30-T',
+    desc:'接通 / 断开本工位常电 KL30 继电器并回读状态。接通时自动解除本工位休眠静音态（恢复后台 TX 在线探活）。',
+    note:'切换后固定等待 50 ms。' },
+  { s:'relay', g:'ADO / Relay · 供电、休眠与射频开关', n:'IGON_CDCU-T / IGON_CDCU-F', a:'', k:'hw', hw:'DMC-DIO48 IgnitionChannel',
+    fmt:'Type=ADO 或 Relay', ex:'IGON_CDCU-T',
+    desc:'接通 / 断开本工位点火信号 IGON（KL15）继电器并回读。接通时解除休眠静音态。',
+    note:'切换后固定等待 50 ms。' },
+  { s:'relay', g:'ADO / Relay · 供电、休眠与射频开关', n:'Sleep-T', a:'', k:'hw', hw:'DMC-DIO48（ECALLKEY_IN / ResSingle / IGON）',
+    fmt:'Type=ADO 或 Relay', ex:'Sleep-T',
+    desc:'进入休眠：1) 开启本工位休眠静音态（暂停 4 s 以太网 Ping 避免唤醒）；2) 置 ON ECALLKEY_IN 与 ResSingle 并回读；3) 断开 IGON_CDCU 并等 150 ms。',
+    note:'不复位其他 IO/CAN 继电器，也不动 PWM/LIN。' },
+  { s:'relay', g:'ADO / Relay · 供电、休眠与射频开关', n:'RF-T', a:'', k:'hw', hw:'DMC 射频 SP6T 开关矩阵（RfSwitchLines）',
+    fmt:'Type=ADO 或 Relay', ex:'RF-T',
+    desc:'将共享 CMW100 射频通路切换到当前工位对应的 SP6T 端口并回读确认，随后等 100 ms。',
+    note:'仅在 dmc.RfSwitchLines 非空时生效；多工位射频分组需设 Sequence=S 串行执行。' },
+  { s:'relay', g:'ADO / Relay · CAN 总线切换继电器', n:'ICAN-T / BCAN-T / BLCAN-T', a:'CCAN-T / CCAN2-T / ECAN-T / ECAN2-T / CAN_RSV_1-T / CAN_RSV_2-T', k:'hw', hw:'DMC-DIO48 CanRelays 字典',
+    fmt:'后缀 -T 接通 / -F 断开', ex:'ICAN-T',
+    desc:'将对应 CAN 子网继电器切通到测试总线并回读确认，切换后等 80 ms。',
+    note:'切通后 10 s 内缓存已验证状态，避免紧随其后的 CAN 发帧重复抢占 COM20 串口锁。' },
+  { s:'relay', g:'ADO / Relay · 报警与唤醒 IO', n:'BLP_Alarm-T / -F', a:'BLP-Alarm-T / -F', k:'hw', hw:'DMC 命名继电器 BLP_Alarm',
+    fmt:'-T 置高 / -F 置低', ex:'BLP_Alarm-T',
+    desc:'控制低有效报警输入 BLP_Alarm（测试结束恢复安全空闲态时置为高电平/悬空，避免阻止休眠）。',
+    note:'切换后等 50 ms 并回读。' },
+  { s:'relay', g:'ADO / Relay · 报警与唤醒 IO', n:'WLP_Alarm-T / -F', a:'', k:'hw', hw:'DMC 命名继电器 WLP_Alarm',
+    fmt:'-T 置高 / -F 置低', ex:'WLP_Alarm-T',
+    desc:'控制低有效报警输入 WLP_Alarm（安全空闲态为高电平/悬空）。',
+    note:'切换后等 50 ms 并回读。' },
+  { s:'relay', g:'ADO / Relay · 报警与唤醒 IO', n:'DOIP_ACT_IN-T / -F', a:'', k:'hw', hw:'DMC 命名继电器 DOIP_ACT_IN',
+    fmt:'-T 置高 / -F 置低', ex:'DOIP_ACT_IN-T',
+    desc:'控制 DoIP 激活线输入激励（安全空闲态为低电平）。',
+    note:'切换后等 50 ms 并回读。' },
+  { s:'relay', g:'ADO / Relay · 报警与唤醒 IO', n:'ECALLKEY_IN-T / -F', a:'HornRlyCtrSw-T / -F', k:'hw', hw:'DMC 命名继电器 ECALLKEY_IN',
+    fmt:'-T 置高 / -F 置低', ex:'HornRlyCtrSw-T',
+    desc:'控制 ECALL 按键/喇叭继电器检测输入（两名称映射到同一继电器 ECALLKEY_IN）。',
+    note:'DUT 休眠要求此路置 ON（Sleep-T 会自动置 ON）。' },
+  { s:'relay', g:'ADO / Relay · 报警与唤醒 IO', n:'Extern_TBox_Mute_IN-T / -F', a:'', k:'hw', hw:'DMC 命名继电器 ResSingle',
+    fmt:'-T 置高 / -F 置低', ex:'Extern_TBox_Mute_IN-T',
+    desc:'控制外部 T-Box 静音输入（映射到继电器 ResSingle）。',
+    note:'DUT 休眠要求此路置 ON（Sleep-T 会自动置 ON）。' },
+  { s:'relay', g:'ADO / Relay · A2B / 按键盒 / AI 复用', n:'A2B1-T / A2B2-T', a:'', k:'hw', hw:'DMC 命名继电器 0-A2B1_1-A2B2',
+    fmt:'A2B1-T（低） / A2B2-T（高）', ex:'A2B1-T',
+    desc:'切换 A2B1 与 A2B2 两路通道：A2B1-T 置低（0），A2B2-T 置高（1）。',
+    note:'单次测试结束复位为低电平。' },
+  { s:'relay', g:'ADO / Relay · A2B / 按键盒 / AI 复用', n:'BUTTON_BOX_IN1..3-T', a:'', k:'hw', hw:'BUTTON_BOX_IN_510R + BUTTON_BOX_IN_6.92K',
+    fmt:'1-T:(0,0) / 2-T:(1,0) / 3-T:(1,1)', ex:'BUTTON_BOX_IN2-T',
+    desc:'通过两路继电器组合模拟按键盒不同下拉阻值档位：1=全断，2=仅 510R 吸合，3=510R 与 6.92K 同时吸合。',
+    note:'单次测试结束两路均复位为断开。' },
+  { s:'relay', g:'ADO / Relay · A2B / 按键盒 / AI 复用', n:'AI1-T / AI2-T / AI3-T', a:'', k:'hw', hw:'DMC 命名继电器 IO1 + IO2',
+    fmt:'AI1:(0,0) / AI2:(1,0) / AI3:(1,1)', ex:'AI2-T',
+    desc:'通过 IO1 / IO2 两路继电器组合切换模拟量采集复用通道。',
+    note:'单次测试结束两路均复位为低电平。' },
+
+  // ================= 三、FigKey 序列步骤 (script.figkey) =================
+  { s:'figkey', g:'FigKey 序列 · RSU 机箱 (10)', n:'Rsu.Scan', a:'', k:'meas', hw:'LXI RSU 机箱（UDP 广播）',
+    fmt:'resourceId', ex:'{"stepType":"Rsu.Scan","parameters":{"resourceId":"RSU_01"}}',
+    desc:'广播扫描网段内所有在位 RSU 板卡，返回板卡数量、型号、槽位号与 IP；0 张板卡时判 FAIL。', note:'默认子网 192.168.201，端口 8080。' },
+  { s:'figkey', g:'FigKey 序列 · RSU 机箱 (10)', n:'Rsu.Query', a:'', k:'meas', hw:'RSU 指定槽位板卡',
+    fmt:'resourceId, position, [waitForReply]', ex:'Rsu.Query',
+    desc:'向指定槽位板卡发送查询帧并返回原始应答报文。', note:'position 范围 0..31。' },
+  { s:'figkey', g:'FigKey 序列 · RSU 机箱 (10)', n:'Rsu.Control', a:'', k:'hw', hw:'RSU 矩阵卡 / 负载卡',
+    fmt:'resourceId, position, deviceType, channel, value', ex:'{"channel":1,"value":1}',
+    desc:'按通道下发原始控制字（功能码 0xA0）：矩阵卡 0=断 / 1..4=BUS1..4；负载卡 0x00/0x10/0x11/0x20/0x21。', note:'运行时校验并发所有权，结束时自动登记安全断开帧。' },
+  { s:'figkey', g:'FigKey 序列 · RSU 机箱 (10)', n:'Rsu.ReleaseAll', a:'', k:'hw', hw:'RSU 指定槽位板卡',
+    fmt:'resourceId, position, deviceType', ex:'Rsu.ReleaseAll',
+    desc:'释放/断开该板卡全部输出通道。', note:'若该板卡存在其他会话占用的输出则拒绝执行。' },
+  { s:'figkey', g:'FigKey 序列 · RSU 机箱 (10)', n:'Rsu.SetReplyMode', a:'', k:'hw', hw:'RSU 指定槽位板卡',
+    fmt:'resourceId, position, deviceType, enabled', ex:'{"enabled":true}',
+    desc:'开启或关闭板卡的 UDP 应答模式。', note:'需独占该板卡。' },
+  { s:'figkey', g:'FigKey 序列 · RSU 机箱 (10)', n:'Rsu.Reset', a:'', k:'hw', hw:'RSU 指定槽位板卡',
+    fmt:'resourceId, position, deviceType', ex:'Rsu.Reset',
+    desc:'向板卡发送硬件复位帧。', note:'需独占该板卡，会恢复上电初始态。' },
+  { s:'figkey', g:'FigKey 序列 · RSU 机箱 (10)', n:'Rsu.DioRead', a:'', k:'meas', hw:'RSU DIO45 (0xD3)',
+    fmt:'resourceId, position, group(1..3), [pin(1..15)]', ex:'Rsu.DioRead',
+    desc:'读取 DIO45 板卡数字输入状态（共 3 组 × 15 路 = 45 路）。', note:'deviceType 自动为 0xD3。' },
+  { s:'figkey', g:'FigKey 序列 · RSU 机箱 (10)', n:'Rsu.DioWrite', a:'', k:'hw', hw:'RSU DIO45 (0xD3)',
+    fmt:'resourceId, position, group(1..3), pin(1..15)/levels', ex:'Rsu.DioWrite',
+    desc:'设置 DIO45 单路或整组数字输出电平，运行结束自动记录置低安全帧。', note:'传入整组 levels 时需独占整个 RSU 资源。' },
+  { s:'figkey', g:'FigKey 序列 · RSU 机箱 (10)', n:'Rsu.PwmRead', a:'', k:'meas', hw:'RSU PWMI45 (0xD5)',
+    fmt:'resourceId, position, channel(1..45)', ex:'Rsu.PwmRead',
+    desc:'读取 PWMI45 指定通道的高低电平时间并换算频率（Hz）与占空比（%）。', note:'强制等待应答。' },
+  { s:'figkey', g:'FigKey 序列 · RSU 机箱 (10)', n:'Rsu.PwmOutput', a:'', k:'hw', hw:'RSU PWMO45 (0xD6)',
+    fmt:'position, channel(1..45), frequencyHz/periodNs, dutyPercent/highNs, [phaseNs, phaseSync]', ex:'{"channel":1,"frequencyHz":200,"dutyPercent":50}',
+    desc:'输出高精度 PWM（支持纳秒级周期/高电平/相位及相位同步）。', note:'结束时自动将高电平置 0 关闭。' },
+
+  { s:'figkey', g:'FigKey 序列 · CAN / DBC (12)', n:'Can.Open / Can.Close', a:'', k:'hw', hw:'CAN 适配器（默认 CAN_01）',
+    fmt:'[resourceId]', ex:'Can.Open',
+    desc:'打开或关闭 CAN 通道。若仍有未关闭的 UDS 会话依赖该通道，Can.Close 会延迟到收尾释放。', note:'支持多工位资源预检与互斥锁。' },
+  { s:'figkey', g:'FigKey 序列 · CAN / DBC (12)', n:'Can.Send', a:'', k:'hw', hw:'CAN 适配器',
+    fmt:'id, data, [extended, canFd, brs]', ex:'Can.Send',
+    desc:'发送单帧 CAN / CAN FD / BRS 报文并记录到 Raw。', note:'listenOnly=true 的只听通道禁止发送。' },
+  { s:'figkey', g:'FigKey 序列 · CAN / DBC (12)', n:'Can.Receive', a:'', k:'meas', hw:'CAN 适配器',
+    fmt:'[filterId, timeoutMs, filterExtended, expected…]', ex:'Can.Receive',
+    desc:'等待接收一帧满足过滤条件的 CAN 报文并按参数校验。', note:'超时判 FAIL。' },
+  { s:'figkey', g:'FigKey 序列 · CAN / DBC (12)', n:'Can.Request', a:'', k:'meas', hw:'CAN 适配器',
+    fmt:'id, data, responseId, [timeoutMs]', ex:'Can.Request',
+    desc:'先注册 responseId 监听再发送请求帧，等待并校验应答帧，避免竞态丢帧。', note:'适用于自定义请求-响应协议。' },
+  { s:'figkey', g:'FigKey 序列 · CAN / DBC (12)', n:'Can.ClearReceive', a:'', k:'flow', hw:'CAN 接收队列',
+    fmt:'[resourceId]', ex:'Can.ClearReceive',
+    desc:'清空当前 CAN 通道软件接收缓存。', note:'常在发送激励或等待新帧前调用。' },
+  { s:'figkey', g:'FigKey 序列 · CAN / DBC (12)', n:'Can.StartCyclic / Can.UpdateCyclic / Can.StopCyclic', a:'', k:'hw', hw:'CAN 适配器',
+    fmt:'id, data, periodMs（Stop 可省 id 停全部）', ex:'Can.StartCyclic',
+    desc:'启动后台周期帧、在线更新周期帧数据（长度须一致）、停止指定或全部周期帧并返回已发送计数。', note:'运行结束自动停止。' },
+  { s:'figkey', g:'FigKey 序列 · CAN / DBC (12)', n:'Can.Wake / Can.Sleep', a:'', k:'hw', hw:'CAN 适配器',
+    fmt:'[resourceId, …]', ex:'Can.Wake',
+    desc:'执行 CAN 总线唤醒或休眠辅助流程。', note:'与序列中网络管理/供电步骤配合。' },
+  { s:'figkey', g:'FigKey 序列 · CAN / DBC (12)', n:'CanSignal.Read', a:'', k:'meas', hw:'CAN 适配器 + DBC 文件',
+    fmt:'dbc, message(名或0xID), signal, [timeoutMs, lowerLimit, upperLimit]', ex:'CanSignal.Read',
+    desc:'等待目标报文并按 DBC 解码单个物理信号值，支持上下限判定并输出到变量。', note:'timeoutMs 默认 3000 ms。' },
+
+  { s:'figkey', g:'FigKey 序列 · 打流交换机 NetworkSwitch (14)', n:'NetworkSwitch.Connect / NetworkSwitch.Disconnect', a:'', k:'hw', hw:'丰柯 T1 打流交换机',
+    fmt:'resourceId / ethernet', ex:'NetworkSwitch.Connect',
+    desc:'建立或断开到丰柯以太网打流交换机的会话连接。', note:'其他命令未连接时会自动建链。' },
+  { s:'figkey', g:'FigKey 序列 · 打流交换机 NetworkSwitch (14)', n:'NetworkSwitch.Execute / NetworkSwitch.Send / NetworkSwitch.Receive', a:'', k:'hw', hw:'丰柯 T1 打流交换机',
+    fmt:'command, [timeoutMs, untilExit]', ex:'NetworkSwitch.Execute',
+    desc:'Execute 同步执行并读到 [exit]；Send/Receive 用于异步拆分下发与分片接收。', note:'上条命令未收完前再次 Send 会报错；Execute 失败会自动 StopAndClear。' },
+  { s:'figkey', g:'FigKey 序列 · 打流交换机 NetworkSwitch (14)', n:'NetworkSwitch.Stop / NetworkSwitch.StopAndClear', a:'', k:'hw', hw:'丰柯 T1 打流交换机',
+    fmt:'resourceId', ex:'NetworkSwitch.StopAndClear',
+    desc:'中断当前正在执行的远端交换机命令；StopAndClear 同时清空输出缓存。', note:'—' },
+  { s:'figkey', g:'FigKey 序列 · 打流交换机 NetworkSwitch (14)', n:'NetworkSwitch.Ping', a:'', k:'meas', hw:'丰柯 T1 打流交换机',
+    fmt:'targetIp, [count=4, maxLossPercent=0, timeoutMs]', ex:'{"targetIp":"172.20.20.44","count":4}',
+    desc:'在交换机端执行 ping，解析丢包率（%）与平均 RTT（ms），按 maxLossPercent 判定。', note:'—' },
+  { s:'figkey', g:'FigKey 序列 · 打流交换机 NetworkSwitch (14)', n:'NetworkSwitch.Iperf', a:'', k:'meas', hw:'丰柯 T1 打流交换机',
+    fmt:'targetIp, [protocol=TCP/UDP, serverPort=5201, durationSeconds=10, parallelStreams=1, reverse, bandwidthMbps=100, minMbps=0]', ex:'NetworkSwitch.Iperf',
+    desc:'在交换机端执行 iperf3 -J 测速，解析吞吐量（Mbps）并按 minMbps 下限判定。', note:'默认超时 30000 ms。' },
+  { s:'figkey', g:'FigKey 序列 · 打流交换机 NetworkSwitch (14)', n:'NetworkSwitch.DownloadFile', a:'', k:'meas', hw:'丰柯 T1 打流交换机',
+    fmt:'remotePath, localPath, [deleteRemote=false]', ex:'NetworkSwitch.DownloadFile',
+    desc:'从交换机下载文件到本机（可选下载后删除远端文件）。', note:'localPath 相对脚本目录解析。' },
+  { s:'figkey', g:'FigKey 序列 · 打流交换机 NetworkSwitch (14)', n:'NetworkSwitch.Configure*（4 项配置）', a:'NetworkSwitch.ConfigureNetwork / NetworkSwitch.SyncNetwork / NetworkSwitch.SetupAutostart / NetworkSwitch.ConfigureSystem', k:'hw', hw:'丰柯 T1 打流交换机',
+    fmt:'configPath / localPath / command', ex:'NetworkSwitch.ConfigureNetwork',
+    desc:'下发交换机网络配置、同步网络配置到本地、配置开机自启、执行系统配置命令。', note:'属于交换机维护/配置类操作。' },
+
+  { s:'figkey', g:'FigKey 序列 · VISA / 程控电源 / DMM (21)', n:'Visa.Connect / Visa.Disconnect', a:'', k:'hw', hw:'任意 VISA / Socket SCPI 仪器',
+    fmt:'resourceId', ex:'Visa.Connect',
+    desc:'Connect 查询 *IDN? 并返回标识字符串；Disconnect 在无未关闭电源输出时释放会话。', note:'—' },
+  { s:'figkey', g:'FigKey 序列 · VISA / 程控电源 / DMM (21)', n:'Visa.Write / Visa.Query', a:'', k:'hw', hw:'任意 VISA / Socket SCPI 仪器',
+    fmt:'resourceId, command', ex:'{"command":"*IDN?"}',
+    desc:'发送原始 SCPI 写指令或查询指令（Query 返回 value / response，并记入 Raw）。', note:'仿真模式下 Query 需在资源 connection.simReplies 中提供应答。' },
+  { s:'figkey', g:'FigKey 序列 · VISA / 程控电源 / DMM (21)', n:'PowerSupply.SetVoltage / PowerSupply.SetCurrentLimit', a:'', k:'hw', hw:'程控电源（SCPI）',
+    fmt:'resourceId, voltage / currentLimit', ex:'{"voltage":13.5}',
+    desc:'下发电压（默认 VOLT {0}）或限流（默认 CURR {0}），支持在资源配置中自定义命令模板。', note:'—' },
+  { s:'figkey', g:'FigKey 序列 · VISA / 程控电源 / DMM (21)', n:'PowerSupply.OutputOn / PowerSupply.OutputOff', a:'', k:'hw', hw:'程控电源（SCPI）',
+    fmt:'resourceId', ex:'PowerSupply.OutputOn',
+    desc:'开启（OUTP ON）或关闭（OUTP OFF）电源输出。', note:'开启后会自动登记；序列结束或异常退出时强制自动发送关电指令（失败自动重连重试一次）。' },
+  { s:'figkey', g:'FigKey 序列 · VISA / 程控电源 / DMM (21)', n:'PowerSupply.MeasureVoltage / PowerSupply.MeasureCurrent', a:'', k:'meas', hw:'程控电源（SCPI）',
+    fmt:'resourceId, [command, lowerLimit, upperLimit]', ex:'PowerSupply.MeasureVoltage',
+    desc:'分别发送 MEAS:VOLT?（V）与 MEAS:CURR?（A）回读电源输出并支持上下限判定。', note:'—' },
+  { s:'figkey', g:'FigKey 序列 · VISA / 程控电源 / DMM (21)', n:'Dmm.Measure*（11 项）', a:'Dmm.MeasureVoltage / Dmm.MeasureCurrent / Dmm.MeasureResistance / Dmm.MeasureVoltageAc / Dmm.MeasureCurrentAc / Dmm.MeasureResistance4W / Dmm.MeasureFrequency / Dmm.MeasureCapacitance / Dmm.MeasureTemperature / Dmm.MeasureDiode / Dmm.MeasureContinuity', k:'meas', hw:'数字万用表（SCPI）',
+    fmt:'resourceId, [command, lowerLimit, upperLimit, shuntOhms]', ex:'Dmm.MeasureVoltage',
+    desc:'标准 SCPI 万用表 11 项测量：DCV/DCI/2W电阻/ACV/ACI/4W电阻/频率/电容/温度/二极管/通断。', note:'Dmm.MeasureVoltage 传入 shuntOhms（>0）时自动按 V/R 换算成电流（A）。' },
+
+  { s:'figkey', g:'FigKey 序列 · UDS / LIN (8)', n:'Uds.Open / Uds.Request / Uds.Close', a:'', k:'meas', hw:'ISO-TP over CAN 适配器',
+    fmt:'Open: txId, rxId, [session, canFd, extended, functionalId]；Request: request, [expectedResponse]', ex:'{"request":"22 F1 90"}',
+    desc:'在指定 CAN 通道上建立/关闭多会话 ISO-TP UDS 客户端并收发十六进制诊断报文；支持掩码匹配 expectedResponse，收到 0x7F 否定响应判 FAIL。', note:'未打开的会话调用 Request 会报错。' },
+  { s:'figkey', g:'FigKey 序列 · UDS / LIN (8)', n:'Lin.Open / Lin.Close', a:'', k:'hw', hw:'FKVCI LIN 适配器（默认 LIN_01）',
+    fmt:'[resourceId]（波特率/master|slave 在资源配置）', ex:'Lin.Open',
+    desc:'打开或关闭 FKVCI LIN 通道，默认 19200 bps、master 模式、增强校验。', note:'—' },
+  { s:'figkey', g:'FigKey 序列 · UDS / LIN (8)', n:'Lin.Send / Lin.Request / Lin.Receive', a:'', k:'meas', hw:'FKVCI LIN 适配器',
+    fmt:'id(0..63), [data, length=8, timeoutMs=1000, checksum=enhanced|classic]', ex:'Lin.Request',
+    desc:'Send 主节点写帧；Request 主节点发帧头并等待从节点应答；Receive 等待接收数据帧并校验长度。', note:'数据长度 1..8 字节。' },
+
+  { s:'figkey', g:'FigKey 序列 · 流程、判定与外部程序 (10)', n:'Flow.Delay', a:'', k:'flow', hw:'无',
+    fmt:'delayMs 或 ms（0..86400000）', ex:'{"delayMs":500}',
+    desc:'异步延时指定毫秒数。', note:'可被中止信号中断。' },
+  { s:'figkey', g:'FigKey 序列 · 流程、判定与外部程序 (10)', n:'Flow.Log / Flow.Comment', a:'', k:'flow', hw:'无',
+    fmt:'message', ex:'Flow.Log',
+    desc:'Log 向执行日志写入一条信息；Comment 为纯注释不执行任何操作。', note:'—' },
+  { s:'figkey', g:'FigKey 序列 · 流程、判定与外部程序 (10)', n:'Flow.SetVariable', a:'', k:'flow', hw:'无',
+    fmt:'name, expression 或 value', ex:'{"name":"v","expression":"1+2"}',
+    desc:'计算表达式或赋予字面量，保存到序列上下文变量表（供后续步骤与 conditionExpression 引用）。', note:'内置变量：System.StationId、System.Simulated、Resource.*。' },
+  { s:'figkey', g:'FigKey 序列 · 流程、判定与外部程序 (10)', n:'Flow.WaitUntil', a:'', k:'flow', hw:'无',
+    fmt:'expression, [maxWaitMs=30000, intervalMs=50]', ex:'Flow.WaitUntil',
+    desc:'按间隔轮询条件表达式直到为真，超时抛出 TimeoutException（判 FAIL）。', note:'—' },
+  { s:'figkey', g:'FigKey 序列 · 流程、判定与外部程序 (10)', n:'Flow.ResourceScope', a:'', k:'flow', hw:'共享 I/O 资源锁作用域',
+    fmt:'children[]', ex:'Flow.ResourceScope',
+    desc:'按顺序执行一组子步骤，并在整个块执行期间统一持有共享 RSU / SCPI 的 I/O 互斥锁。', note:'汇总子步骤的 Raw、测量值与失败状态。' },
+  { s:'figkey', g:'FigKey 序列 · 流程、判定与外部程序 (10)', n:'Check.Equal / Check.Contains / Check.Limit', a:'', k:'flow', hw:'无',
+    fmt:'value + expected / substring / (lowerLimit, upperLimit, unit)', ex:'Check.Limit',
+    desc:'对表达式或变量值进行相等判定、子串包含判定或数值上下限判定。', note:'—' },
+  { s:'figkey', g:'FigKey 序列 · 流程、判定与外部程序 (10)', n:'Exe.Run', a:'', k:'warn', hw:'本机外部 .exe 程序',
+    fmt:'exePath, [arguments, successExitCode=0]', ex:'{"exePath":"tool.exe","arguments":"-v"}',
+    desc:'静默启动本机 .exe 程序并捕获 stdout/stderr，按退出码判定 PASS/FAIL；超时或取消时强制杀进程树。', note:'仅允许 .exe 扩展名；仿真模式自动 SKIP。' },
+
+  // ================= 四、内置核心执行器 (ExecutorRegistry) =================
+  { s:'exec', g:'内置核心执行器 · 连接与主机测试 (7)', n:'device.connect', a:'CONNECT-AGENT / CONNECT-ECU', k:'hw', hw:'Agent TCP / ECU (DoIP/DoCAN)',
+    fmt:'Type=Item, Command=CONNECT-ECU', ex:'CONNECT-ECU',
+    desc:'按工程或工位配置建立 Agent 或 ECU 连接；失败默认中止批次。', note:'表格脚本（带 Config 表）常用起始步骤。' },
+  { s:'exec', g:'内置核心执行器 · 连接与主机测试 (7)', n:'agent', a:'', k:'meas', hw:'板端 Agent（TCP JSON）',
+    fmt:'item.Command + Params（支持 each[] 批量循环）', ex:'agent',
+    desc:'通用下位机 Agent 命令执行器，按 Limits 判定返回 JSON 字段；支持根据 duration_s 自动拉长超时。', note:'DV/PV 模式通常跳过依赖 Agent 的步骤。' },
+  { s:'exec', g:'内置核心执行器 · 连接与主机测试 (7)', n:'host.ping', a:'', k:'meas', hw:'上位机网卡',
+    fmt:'目标 IP / 次数 / 丢包率限制', ex:'host.ping',
+    desc:'上位机到板端的 Ping 连通性测试（EE-ETH-03）。', note:'—' },
+  { s:'exec', g:'内置核心执行器 · 连接与主机测试 (7)', n:'host.iperf', a:'', k:'meas', hw:'本机 iperf3.exe + 网卡',
+    fmt:'目标 IP / 端口 / 时长 / 带宽', ex:'host.iperf',
+    desc:'调用本机 iperf3 -J 执行吞吐量与丢包率测试并解析 JSON 结果。', note:'需在上位机安装 iperf3.exe。' },
+  { s:'exec', g:'内置核心执行器 · 连接与主机测试 (7)', n:'host.uart / host.usb', a:'', k:'meas', hw:'PC 串口（如 FT234XD）/ USB 调试口',
+    fmt:'com_port / 循环次数', ex:'host.uart',
+    desc:'host.uart 发送测试串并验证 Agent 侧回环；host.usb 检测串口号枚举与插拔重连稳定性。', note:'—' },
+  { s:'exec', g:'内置核心执行器 · 连接与主机测试 (7)', n:'doip.activation', a:'', k:'hw', hw:'ECU DoIP（ISO 13400-2）',
+    fmt:'—', ex:'doip.activation',
+    desc:'重新建立 DoIP 连接并验证路由激活（EE-ETH-05）。', note:'—' },
+
+  { s:'exec', g:'内置核心执行器 · 电源与 DV 流程 (6)', n:'dv.poweron', a:'', k:'hw', hw:'程控电源 + DoIP',
+    fmt:'默认超时 80 s', ex:'dv.poweron',
+    desc:'DV Step 1：给 DUT 上电并持续等待 DoIP 就绪。', note:'—' },
+  { s:'exec', g:'内置核心执行器 · 电源与 DV 流程 (6)', n:'dv.power.lifecycle', a:'action=shutdown / restart', k:'warn', hw:'仅仿真 DUT（KL15 / KL30）',
+    fmt:'{"action":"shutdown"} / {"action":"restart"}', ex:'dv.power.lifecycle',
+    desc:'FSC 下电与受控重启验证，配合 Boot Counter 差值判定。', note:'当前仅支持仿真模式，实机模式自动 SKIP。' },
+  { s:'exec', g:'内置核心执行器 · 电源与 DV 流程 (6)', n:'dv.cansignals', a:'', k:'hw', hw:'Agent / CAN + UDS DID 0x0328',
+    fmt:'—', ex:'dv.cansignals',
+    desc:'DV Step 2：设置前置 CAN 信号（BCM_ON2C、VehicleSpeed），并用 DID 0x0328 复核车速条件。', note:'—' },
+  { s:'exec', g:'内置核心执行器 · 电源与 DV 流程 (6)', n:'dv.supply.snapshot', a:'', k:'meas', hw:'电流采集通道（FKCollector 等）',
+    fmt:'—', ex:'dv.supply.snapshot',
+    desc:'读取当前工位采集通道的端电压、平均电流和峰值电流，不改变电源设定。', note:'—' },
+  { s:'exec', g:'内置核心执行器 · 电源与 DV 流程 (6)', n:'instrument.current', a:'', k:'meas', hw:'程控电源 + 万用表/采集卡',
+    fmt:'多电压档位列表', ex:'instrument.current',
+    desc:'DV Step 10：在各供电电压下记录整机电流并按上下限判定。', note:'默认 required=true，缺仪器会报错。' },
+  { s:'exec', g:'内置核心执行器 · 电源与 DV 流程 (6)', n:'ee.powerloss', a:'', k:'hw', hw:'程控电源 + Agent',
+    fmt:'循环次数', ex:'ee.powerloss',
+    desc:'EE-P-03 异常掉电恢复：循环掉电/上电并验证 Agent 可重新连接、文件系统完整。', note:'—' },
+
+  { s:'exec', g:'内置核心执行器 · 标准 UDS (11)', n:'uds.session / uds.unlock', a:'', k:'meas', hw:'ECU（DoIP / DoCAN）',
+    fmt:'会话类型 / Level 1 安全访问', ex:'uds.unlock',
+    desc:'uds.session：0x10 诊断会话控制；uds.unlock：进扩展会话 + 27 服务 Level 1 种子密钥解锁 + 启动 TesterPresent。', note:'—' },
+  { s:'exec', g:'内置核心执行器 · 标准 UDS (11)', n:'uds.floats', a:'', k:'meas', hw:'ECU（DID 0x0366 / 0x0367）',
+    fmt:'电压或温度通道配置', ex:'uds.floats',
+    desc:'读取板端多路电压（0x0367）或温度（0x0366）浮点 DID 并逐路判定。', note:'字节序由 diag.floatBigEndian 控制（默认大端）。' },
+  { s:'exec', g:'内置核心执行器 · 标准 UDS (11)', n:'uds.versions', a:'', k:'meas', hw:'ECU（DID F180/F189/0322 等）',
+    fmt:'Master File 配置', ex:'uds.versions',
+    desc:'DV Step 4：读取软硬件版本并与工程 Master File 核对（空值仅记录）。', note:'—' },
+  { s:'exec', g:'内置核心执行器 · 标准 UDS (11)', n:'uds.bootcounter', a:'', k:'meas', hw:'ECU',
+    fmt:'baseline / end', ex:'uds.bootcounter',
+    desc:'DV Step 5 / 11：读取 Boot Counter 初始值或结束值，并校验差值（防止异常重启/故障计数增长）。', note:'—' },
+  { s:'exec', g:'内置核心执行器 · 标准 UDS (11)', n:'uds.dtc.read / uds.dtc.clear', a:'', k:'meas', hw:'ECU（0x19 0x02 / 0x14）',
+    fmt:'Allowed DTC 列表', ex:'uds.dtc.read',
+    desc:'读取 DTC 并过滤允许列表；clear 清除全部 DTC 后再次读取确认。', note:'—' },
+  { s:'exec', g:'内置核心执行器 · 标准 UDS (11)', n:'uds.faults', a:'', k:'meas', hw:'ECU（0x31 例程）',
+    fmt:'FaultRoutineId', ex:'uds.faults',
+    desc:'DV Step 9：通过 0x31 例程读取主动故障 / Fault Storage。', note:'—' },
+  { s:'exec', g:'内置核心执行器 · 标准 UDS (11)', n:'uds.load / uds.rtt / uds.tempmonitor', a:'', k:'meas', hw:'ECU',
+    fmt:'—', ex:'uds.load',
+    desc:'uds.load 读 A 核（0x0326）/ R 核（0x0327）负载；uds.rtt 统计 UDS 往返时延；uds.tempmonitor 以 1 Hz 持续读温度验证刷新无中断。', note:'—' },
+
+  { s:'exec', g:'内置核心执行器 · 脚本桥接与报告 (9)', n:'script.uds / script.can / script.canoff / script.candbc', a:'', k:'meas', hw:'CAN / UDS / DoIP',
+    fmt:'由脚本加载器自动映射', ex:'script.uds',
+    desc:'分别承载表格脚本中的 UDS、CAN 收发、CAN 周期停止及 DBC 信号解码步骤。', note:'—' },
+  { s:'exec', g:'内置核心执行器 · 脚本桥接与报告 (9)', n:'script.wait / script.figkey / script.labview', a:'', k:'flow', hw:'按子步骤而定',
+    fmt:'由脚本加载器自动映射', ex:'script.labview',
+    desc:'分别承载 Wait 延时、FigKey 原生序列（75 个步骤）与原台架 LabVIEW 扩展步骤。', note:'—' },
+  { s:'exec', g:'内置核心执行器 · 脚本桥接与报告 (9)', n:'script.unavailable / report.generate', a:'', k:'flow', hw:'无',
+    fmt:'—', ex:'report.generate',
+    desc:'script.unavailable 承载缺资料或未识别步骤（执行直接报错/跳过）；report.generate 为引擎内置报告生成钩子（PDF/Excel）。', note:'只要存在未执行的缺资料步骤，整批结论最多为 PARTIAL。' },
+
+  // ================= 五、硬件板卡 / 配置 / 判定规则 =================
+  { s:'hwref', g:'RSU 机箱 LXI 板卡目录（11 种 + 扩展设备）', n:'M32X4 (0xC3) / M48X2 (0xC2)', a:'矩阵切换卡', k:'hw', hw:'LXI RSU UDP 8080',
+    fmt:'Configure.ini：总线C通道（如 1C1 / M32X4-2:3C9）', ex:'M32X4-2:3C9',
+    desc:'M32X4 为 32 通道 × 4 总线（支持 BUS 串接 200Ω 电阻）；M48X2 为 48 通道 × 2 总线。', note:'同一脚本信号可用逗号配多个交叉点，一起接通/断开。' },
+  { s:'hwref', g:'RSU 机箱 LXI 板卡目录（11 种 + 扩展设备）', n:'L2402 / L1606 / L0812 / L0430', a:'0xC5 / 0xC6 / 0xC7 / 0xC8 负载切换卡', k:'hw', hw:'LXI RSU UDP 8080',
+    fmt:'RsuIo.ini：L2402-1:CH3=L1NO', ex:'L2402-1:CH3=L1NO',
+    desc:'L2402（24路 2A，支持 L1NC/L1NO/L2NC/L2NO）；L1606（16路 6A，支持 L1NC/L1NO）；L0812（8路 12A，支持 L1NC/L1NO）；L0430（4路 30A，支持 L1NC）。', note:'控制字：LoadOff=0x00, L1NC=0x10, L1NO=0x11, L2NC=0x20, L2NO=0x21。' },
+  { s:'hwref', g:'RSU 机箱 LXI 板卡目录（11 种 + 扩展设备）', n:'DIO45 (0xD3)', a:'数字输入/输出卡', k:'hw', hw:'LXI RSU UDP 8080',
+    fmt:'RsuIo.ini：DIO45-1:DO5 或 =LOW', ex:'DIO45-1:DO6=LOW',
+    desc:'45 路 5 V 数字 IO（分 0xB1/0xB2/0xB3 三组，每组 15 路）。默认高电平有效，加 =LOW 设为低电平有效。', note:'—' },
+  { s:'hwref', g:'RSU 机箱 LXI 板卡目录（11 种 + 扩展设备）', n:'PWMI45 (0xD5) / PWMO45 (0xD6)', a:'PWM 采集 / 输出卡', k:'hw', hw:'LXI RSU UDP 8080',
+    fmt:'RsuIo.ini：PWM=PWMO45-1:CH1,PWMI45-1:CH1', ex:'PWMO45-1:CH1,PWMI45-1:CH1',
+    desc:'各 45 路 5 V PWM 通道（纳秒级周期/高电平/相位）。PWMI45 可省略（仅输出不回读）。', note:'PWM 步骤第三段可指定信号名，如 200|50|PWM2。' },
+  { s:'hwref', g:'RSU 机箱 LXI 板卡目录（11 种 + 扩展设备）', n:'AI45 (0xD7) / AO15 (0xD8)', a:'模拟量采集 / 输出卡', k:'hw', hw:'LXI RSU UDP 8080',
+    fmt:'AI: AI45-1:CH7=x2.5+0.1@V ｜ AO: AO15-1:CH2=5/0.5', ex:'AI45-1:CH7=x2.5+0.1@V',
+    desc:'AI45 为 45 路 ±10 V 采集（工程值 = 电压 × 倍率 + 偏移）；AO15 为 15 路 0–10 V 输出（=接通电压/断开电压）。', note:'同名 AO + AI 配置可实现 AO 步骤自动回读判定（仿真自带回环）。' },
+  { s:'hwref', g:'RSU 机箱 LXI 板卡目录（11 种 + 扩展设备）', n:'FKVCI / 中盛 RS485 IO', a:'CAN-LIN 盒 / Modbus RTU 继电器', k:'hw', hw:'192.168.201.130..145 / COM30 9600',
+    fmt:'FKVCI:设备号:通道号（每卡 6 CAN + 6 LIN）', ex:'FKVCI:0:0',
+    desc:'FKVCI 每卡 6 路 CAN + 6 路 LIN（Module 1–3 默认卡 #0，4–6 卡 #1）。中盛 IO 支持 FC01 读继电器、FC02 读 DI、FC05/FC0F 写继电器，并用于 IO 休眠唤醒切换。', note:'RSU 窗口与中盛 IO 窗口实机操作均需管理员登录并手动解锁。' },
+
+  { s:'hwref', g:'判定表换算标签（CAN_Jugde_F/S）与 CMW100 可靠性码', n:'T@（tag = T）', a:'NTC 温度换算', k:'flow', hw:'无',
+    fmt:'先按 factor/offset，再套 ADC_To_Temp.vi 公式', ex:'T@BUB_CELL_NTC_DET',
+    desc:'将原始 ADC 值按 LabVIEW ADC_To_Temp.vi 公式换算成摄氏温度（℃）。', note:'常用于备电 NTC 温度检测。' },
+  { s:'hwref', g:'判定表换算标签（CAN_Jugde_F/S）与 CMW100 可靠性码', n:'I16_F / RTC_S', a:'定点数 / RTC 秒', k:'flow', hw:'无',
+    fmt:'I16_F: 4 字节（高2有符号整数+低2百分小数）', ex:'I16_F',
+    desc:'I16_F 解析大端定点数（如 00 19 00 32 → 25.50）；RTC_S 解析 2 字节（分×60 + 秒）供 RTC 步骤求差。', note:'—' },
+  { s:'hwref', g:'判定表换算标签（CAN_Jugde_F/S）与 CMW100 可靠性码', n:'CN| / ASC| / M| / CC|', a:'特殊文本/射频解码', k:'flow', hw:'无',
+    fmt:'配合 Byte;/Bit; 切片', ex:'ASC|0',
+    desc:'CN| 解码 GNSS 载噪比；ASC| 提取逗号分隔 ASCII 数值；M| 计算 V2X RSSI 平均；CC| 提取指定偏移 ASCII 数字。', note:'—' },
+  { s:'hwref', g:'判定表换算标签（CAN_Jugde_F/S）与 CMW100 可靠性码', n:'ASC + bool / bool', a:'字符串非空校验', k:'flow', hw:'无',
+    fmt:'CAN_Jugde_S 期望填 bool', ex:'bool',
+    desc:'ASC+bool 检查是否为非空可打印 ASCII；普通 bool 检查字节切片不全为 0x00 且不全为 0xFF。期望留空表示仅记录不判定。', note:'—' },
+  { s:'hwref', g:'判定表换算标签（CAN_Jugde_F/S）与 CMW100 可靠性码', n:'CMW100 可靠性码', a:'0 / 3 / 4 / 6 / 8 / 71', k:'meas', hw:'R&S CMW100',
+    fmt:'VS_R 返回值第 0 列', ex:'0,19.85,…',
+    desc:'0=OK（正常）；8=Sync Error（允许读取，WLAN 自动重测）；3=Overdriven（过载）；4=Underdriven（欠载）；6=Trigger Timeout（未检测到发射/触发超时）；71=Signal Bandwidth Mismatch（带宽不匹配，WLAN 自动重测）。', note:'3/4/6/71 判为 FAIL；其余码（如 1/2/9/24/26/52）按仪器异常处理。' },
+
+  // ================= 六、AI 接口 (MCP 工具) =================
+  { s:'mcp', g:'AI 接口 (MCP) · 只读工具 (15)', n:'get_status / get_stations', a:'', k:'meas', hw:'上位机状态 + 在线探测',
+    fmt:'无参数', ex:'get_status',
+    desc:'get_status 返回版本、工程、脚本、运行态、遥测、模式与弹框；get_stations 返回 6 个 Module 进度、ECU/TX/VLAN IP（含 txIpP7 / t1VlanIpP8）与最近失败项。', note:'只监听 127.0.0.1 / ::1，需 Bearer 令牌。' },
+  { s:'mcp', g:'AI 接口 (MCP) · 只读工具 (15)', n:'get_logs / list_log_files / read_log_file', a:'', k:'meas', hw:'日志缓存 / 磁盘日志目录',
+    fmt:'level, contains, station, root(app|testlog), file(today|exceptions|相对路径)', ex:'read_log_file',
+    desc:'读取界面执行日志（最近 4000 行）或磁盘按天日志、异常日志、TestLog 数据文件（禁止 .. 路径穿越）。', note:'—' },
+  { s:'mcp', g:'AI 接口 (MCP) · 只读工具 (15)', n:'get_results / get_script / get_history / get_history_run', a:'', k:'meas', hw:'结果缓存 / SQLite results.db',
+    fmt:'module, only_failed, include_raw, run_id', ex:'get_results',
+    desc:'查询当前测试结果（含报文与重测）、已加载脚本步骤及历史运行明细。', note:'—' },
+  { s:'mcp', g:'AI 接口 (MCP) · 只读工具 (15)', n:'get_hardware / get_bench_config', a:'', k:'meas', hw:'DeviceHub / RSU / Bench.json',
+    fmt:'[max_chars]', ex:'get_hardware',
+    desc:'查看设备连接地址、RSU 槽位与当前闭合信号、台架 Bench.json 与 profiles 列表。', note:'—' },
+  { s:'mcp', g:'AI 接口 (MCP) · 只读工具 (15)', n:'get_process_info / list_windows / screenshot / wait_for_state', a:'', k:'meas', hw:'进程 / Win32 窗口 / WPF 渲染',
+    fmt:'window(main|active|标题), state(idle|running|paused)', ex:'get_process_info',
+    desc:'监控内存/句柄/界面线程响应（不依赖 UI 线程）、枚举窗口与等待确认的 MessageBox、截取窗口 PNG、等待运行状态切换。', note:'—' },
+  { s:'mcp', g:'AI 接口 (MCP) · 操作工具 (10，需勾选允许操作)', n:'start_test / stop_test / pause_resume_test', a:'', k:'hw', hw:'触发测试流程（实机将上电/切继电器）',
+    fmt:'start: [rounds, duration_minutes, start_cycle, confirm_simulation]；stop: reason', ex:'start_test',
+    desc:'与主界面启动/停止/暂停继续按钮走同一套检查；模拟模式需 confirm_simulation=true；停止必填原因。', note:'AI 不能替操作员点击确认框。' },
+  { s:'mcp', g:'AI 接口 (MCP) · 操作工具 (10，需勾选允许操作)', n:'load_script / load_cycle_script / load_project', a:'', k:'hw', hw:'上位机工程与脚本加载',
+    fmt:'path, [remember, discard_changes]', ex:'load_script',
+    desc:'加载测试序列、电源循环表或 .fk 工程文件（运行中禁止加载）。', note:'—' },
+  { s:'mcp', g:'AI 接口 (MCP) · 操作工具 (10，需勾选允许操作)', n:'select_steps / set_module_enabled / show_tab / run_step', a:'', k:'hw', hw:'测试树 / 工位开关 / 单步执行',
+    fmt:'run_step: id, [module, wait_seconds, confirm_simulation]', ex:'run_step',
+    desc:'修改勾选（all/none/default/ids/only）、启用停用 Module、切换主界面页签、单步运行并返回该步完整结果与报文。', note:'所有操作类调用以 [AI/MCP] 记入日志并串行互斥。' }
+];
+
+const KIND_META = {
+  hw:    { label: '硬件控制/输出', cls: 'fk-tag-hw' },
+  meas:  { label: '采集/测量/通信', cls: 'fk-tag-meas' },
+  flow:  { label: '流程/逻辑/规则', cls: 'fk-tag-flow' },
+  warn:  { label: '受限/仅仿真',   cls: 'fk-tag-warn' },
+  unsup: { label: '未实现/缺资料', cls: 'fk-tag-unsup' }
+};
+
+let activeSys = 'all';
+const qEl = document.getElementById('q');
+const kindEl = document.getElementById('kindFilter');
+const tabsEl = document.getElementById('tabs');
+const contentEl = document.getElementById('content');
+const countEl = document.getElementById('countText');
+const statsEl = document.getElementById('stats');
+
+function esc(str){
+  return String(str ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+}
+function hl(str, term){
+  const raw = String(str ?? '');
+  if (!term) return esc(raw);
+  const re = new RegExp(term.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'gi');
+  let out = '', last = 0, m;
+  while ((m = re.exec(raw)) !== null){
+    if (m.index > last) out += esc(raw.slice(last, m.index));
+    out += '<mark class="fk-hl">' + esc(m[0]) + '</mark>';
+    last = m.index + m[0].length;
+    if (m[0].length === 0) break;
+  }
+  return out + esc(raw.slice(last));
+}
+
+function renderStats(){
+  const total = ITEMS.length;
+  const hw = ITEMS.filter(x => x.k === 'hw').length;
+  const meas = ITEMS.filter(x => x.k === 'meas').length;
+  const fk = ITEMS.filter(x => x.s === 'figkey').length;
+  const warn = ITEMS.filter(x => x.k === 'warn' || x.k === 'unsup').length;
+  const cards = [
+    { num: total, lbl: '收录词条总数（含合并）' },
+    { num: hw, lbl: '硬件控制 / 输出词条' },
+    { num: meas, lbl: '采集 / 测量 / 通信词条' },
+    { num: '75', lbl: `FigKey 原生步骤（${fk} 词条）` },
+    { num: '33 / 25', lbl: '核心执行器 / MCP 工具' },
+    { num: warn, lbl: '受限 / 仅仿真 / 未支持' }
+  ];
+  statsEl.innerHTML = cards.map(c => `<div class="fk-stat"><div class="fk-stat-num">${c.num}</div><div class="fk-stat-lbl">${c.lbl}</div></div>`).join('');
+}
+
+function renderTabs(){
+  tabsEl.innerHTML = SYSTEMS.map(s => {
+    const cnt = s.id === 'all' ? ITEMS.length : ITEMS.filter(x => x.s === s.id).length;
+    return `<button type="button" class="fk-tab${s.id === activeSys ? ' active' : ''}" data-sys="${s.id}">${esc(s.label)} (${cnt})</button>`;
+  }).join('');
+  tabsEl.querySelectorAll('.fk-tab').forEach(btn => {
+    btn.addEventListener('click', () => { activeSys = btn.dataset.sys; renderTabs(); render(); });
+  });
+}
+
+function renderConfigRef(){
+  if (activeSys !== 'all' && activeSys !== 'hwref') return '';
+  if (qEl.value.trim() || kindEl.value !== 'all') return '';
+  return `
+  <section class="fk-group">
+    <div class="fk-group-hdr"><h2 class="fk-group-title">配置文件写法速查（5U.ini / Configure.ini / RsuIo.ini）</h2></div>
+    <div class="fk-ref-grid">
+      <div class="fk-ref-card">
+        <h4>5U.ini（板卡型号 → 槽位号）</h4>
+        <pre class="fk-pre">M32X4-1 = 2
+L2402-1 = 3
+DIO45-1 = 4
+PWMI45-1 = 5
+PWMO45-1 = 6
+AI45-1 = 7
+AO15-1 = 8</pre>
+      </div>
+      <div class="fk-ref-card">
+        <h4>Configure.ini（矩阵卡点位）</h4>
+        <pre class="fk-pre">Slot=1
+Current_N = 1C1,2C2
+Current_Q = 1C3
+SIG_A = M32X4-2:3C9
+SIG_B = M48X2-1:2C40</pre>
+      </div>
+      <div class="fk-ref-card">
+        <h4>RsuIo.ini（负载 / DIO / PWM / AI / AO）</h4>
+        <pre class="fk-pre">Slot=1
+BT = L2402-1:CH1=L1NO
+ActiveH = DIO45-1:DO1
+ActiveL = DIO45-1:DO2=LOW
+PWM = PWMO45-1:CH1,PWMI45-1:CH1
+VBAT = AI45-1:CH7=x2.5+0.1@V
+VREF = AO15-1:CH2=5
+VSENSE = AO15-1:CH3=2.5/0.5,AI45-1:CH9</pre>
+      </div>
+    </div>
+  </section>`;
+}
+
+function render(){
+  const term = qEl.value.trim();
+  const termL = term.toLowerCase();
+  const kf = kindEl.value;
+  const filtered = ITEMS.filter(x => {
+    if (activeSys !== 'all' && x.s !== activeSys) return false;
+    if (kf === 'warn') { if (x.k !== 'warn' && x.k !== 'unsup') return false; }
+    else if (kf !== 'all' && x.k !== kf) return false;
+    if (!termL) return true;
+    return [x.n, x.a, x.g, x.hw, x.fmt, x.ex, x.desc, x.note].join(' ').toLowerCase().includes(termL);
+  });
+
+  countEl.textContent = `当前显示 ${filtered.length} / ${ITEMS.length} 条记录`;
+  if (filtered.length === 0){
+    const msg = term ? `没有匹配「${esc(term)}」的步骤，请尝试更换关键词或重置筛选。` : '当前筛选条件下没有匹配的步骤，请尝试切换性质或重置筛选。';
+    contentEl.innerHTML = `<div class="fk-empty">${msg}</div>`;
+    return;
+  }
+
+  const groups = new Map();
+  for (const item of filtered){
+    if (!groups.has(item.g)) groups.set(item.g, []);
+    groups.get(item.g).push(item);
+  }
+
+  let html = '';
+  for (const [gName, rows] of groups){
+    html += `<section class="fk-group">
+      <div class="fk-group-hdr">
+        <h2 class="fk-group-title">${esc(gName)}</h2>
+        <span class="fk-group-cnt">${rows.length} 项</span>
+      </div>
+      <div class="fk-tbl-wrap"><table class="fk-tbl">
+        <thead><tr>
+          <th style="width:21%">步骤 / 指令名称</th>
+          <th style="width:17%">操作硬件 / 对象</th>
+          <th style="width:21%">参数格式与示例</th>
+          <th style="width:41%">详细说明与注意事项</th>
+        </tr></thead><tbody>`;
+    for (const r of rows){
+      const km = KIND_META[r.k] || KIND_META.flow;
+      html += `<tr>
+        <td>
+          <div class="fk-name">${hl(r.n, term)}</div>
+          ${r.a ? `<div class="fk-alias">别名/扩展：${hl(r.a, term)}</div>` : ''}
+          <div class="fk-tags"><span class="fk-tag ${km.cls}">${km.label}</span></div>
+        </td>
+        <td>${hl(r.hw, term)}</td>
+        <td>
+          <div><span class="fk-code">${hl(r.fmt, term)}</span></div>
+          ${r.ex && r.ex !== '—' ? `<div style="margin-top:4px"><span class="fk-code">${hl(r.ex, term)}</span><button type="button" class="fk-copy" data-copy="${esc(r.ex)}">复制</button></div>` : ''}
+        </td>
+        <td>
+          <div>${hl(r.desc, term)}</div>
+          ${r.note && r.note !== '—' ? `<div class="fk-detail"><strong>注意：</strong>${hl(r.note, term)}</div>` : ''}
+        </td>
+      </tr>`;
+    }
+    html += `</tbody></table></div></section>`;
+  }
+  html += renderConfigRef();
+  contentEl.innerHTML = html;
+
+  function copyText(txt){
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      return navigator.clipboard.writeText(txt).catch(() => fallbackCopy(txt));
+    }
+    return fallbackCopy(txt);
+  }
+  function fallbackCopy(txt){
+    const ta = document.createElement('textarea');
+    ta.value = txt;
+    ta.setAttribute('readonly', '');
+    ta.style.position = 'fixed';
+    ta.style.opacity = '0';
+    document.body.appendChild(ta);
+    ta.select();
+    let ok = false;
+    try { ok = document.execCommand('copy'); } catch (_) {}
+    document.body.removeChild(ta);
+    return ok ? Promise.resolve() : Promise.reject();
+  }
+  contentEl.querySelectorAll('.fk-copy').forEach(btn => {
+    btn.addEventListener('click', () => {
+      const txt = btn.getAttribute('data-copy') || '';
+      copyText(txt).then(
+        () => { btn.textContent = '已复制'; setTimeout(() => btn.textContent = '复制', 1200); },
+        () => { btn.textContent = '失败'; setTimeout(() => btn.textContent = '复制', 1200); }
+      );
+    });
+  });
+}
+
+qEl.addEventListener('input', render);
+kindEl.addEventListener('change', render);
+document.getElementById('resetBtn').addEventListener('click', () => {
+  activeSys = 'all'; qEl.value = ''; kindEl.value = 'all'; renderTabs(); render();
+});
+
+document.getElementById('printBtn').addEventListener('click', () => window.print());
+(function(){
+  const btn = document.getElementById('themeBtn');
+  const root = document.documentElement;
+  function isDark(){
+    const t = root.getAttribute('data-theme');
+    if (t === 'dark') return true;
+    if (t === 'light') return false;
+    return window.matchMedia && window.matchMedia('(prefers-color-scheme:dark)').matches;
+  }
+  function sync(){ btn.textContent = isDark() ? '浅色模式' : '深色模式'; }
+  btn.addEventListener('click', () => {
+    root.setAttribute('data-theme', isDark() ? 'light' : 'dark');
+    sync();
+  });
+  sync();
+})();
+
+renderStats();
+renderTabs();
+render();
+</script>
+</body>
+</html>

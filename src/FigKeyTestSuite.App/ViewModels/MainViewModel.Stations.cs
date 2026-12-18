@@ -54,7 +54,33 @@ public partial class MainViewModel
         Bench = () => CurrentBench,
         VciBindings = RsuChassisVciBindings,
         RunStateSource = this,
+        VciStationBindings = () =>
+        {
+            Project.Uts.EnsureStationBindings();
+            return Project.Uts.StationBindings
+                .Select(b => new FigKeyTestSuite.App.Views.VciStationBinding(b.StationIndex, b.Can1Channel ?? "", b.Can2Channel ?? "", b.LinChannel ?? ""))
+                .ToList();
+        },
+        ApplyVciStationBindings = ApplyVciStationBindings,
     };
+
+    /// <summary>板卡 IO 配置 CAN / LIN 页签保存：写回工程的工位绑定、同步到台架工位，并标记工程已修改（需保存工程）。</summary>
+    private string? ApplyVciStationBindings(IReadOnlyList<FigKeyTestSuite.App.Views.VciStationBinding> bindings)
+    {
+        if (IsRunning || IsShuttingDown) return Loc.T("Rsu.Gate.Running");
+        Project.Uts.EnsureStationBindings();
+        foreach (var b in bindings)
+        {
+            if (b.StationIndex < 0 || b.StationIndex >= Project.Uts.StationBindings.Count) continue;
+            var target = Project.Uts.StationBindings[b.StationIndex];
+            target.Can1Channel = b.Can1.Trim();
+            target.Can2Channel = b.Can2.Trim();
+            target.LinChannel = b.Lin.Trim();
+        }
+        CurrentBench.ApplyUtsStationBindings(Project.Uts, Project.Stations, overwriteCanChannels: true);
+        MarkProjectDirty();
+        return null;
+    }
 
     /// <summary>中盛继电器 IO 窗口用到的主界面状态（串口设置取自工程「测试/休眠输入」）。</summary>
     internal FigKeyTestSuite.App.Views.ZhongshengIoContext CreateZhongshengIoContext() => new()

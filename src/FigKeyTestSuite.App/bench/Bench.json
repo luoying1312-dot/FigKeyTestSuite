@@ -104,6 +104,7 @@
                 "timeoutMs":  500,
                 "cardMapIniPath":  "",
                 "matrixIniPath":  "",
+                "ioIniPath":  "",
                 "dmmIniPath":  ""
             },
     "stations":  [

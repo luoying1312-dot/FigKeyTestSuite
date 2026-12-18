@@ -1,12 +1,12 @@
 ﻿; FigKey Test Suite 安装包（Inno Setup 6）
-; 用法：ISCC.exe /DSourceDir=<dotnet publish 输出目录> /DAppVersion=1.2.25 installer\FigKeyTestSuite.iss
+; 用法：ISCC.exe /DSourceDir=<dotnet publish 输出目录> /DAppVersion=1.2.30 installer\FigKeyTestSuite.iss
 ; 发布命令：dotnet publish src/FigKeyTestSuite.App/FigKeyTestSuite.App.csproj -c Release -r win-x64 --self-contained true -o <SourceDir>
 
 #ifndef SourceDir
   #error 需要通过 /DSourceDir=... 指定 dotnet publish 输出目录
 #endif
 #ifndef AppVersion
-  #define AppVersion "1.2.25"
+  #define AppVersion "1.2.30"
 #endif
 #ifndef OutputDir
   #define OutputDir "..\dist"

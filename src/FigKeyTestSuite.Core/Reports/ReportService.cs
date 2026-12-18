@@ -1,5 +1,6 @@
 using System.Globalization;
 using System.Text;
+using System.Text.Json;
 using System.Text.RegularExpressions;
 using ClosedXML.Excel;
 using FigKeyTestSuite.Core.Cycle;
@@ -11,6 +12,19 @@ using MigraDoc.Rendering;
 using PdfSharp.Fonts;
 
 namespace FigKeyTestSuite.Core.Reports;
+
+/// <summary>自动收尾后的批次结论。CSV 中的测量行不包含所有中止、缺项及收尾错误。</summary>
+public sealed record TestLogOutcome(string Batch, bool Simulated, Dictionary<string, string> Stations)
+{
+    internal string Resolve(string station, bool hasFailure)
+    {
+        if (Batch is "ERROR" or "ABORT") return Batch;
+        if (hasFailure) return "FAIL";
+        var verdict = Stations.GetValueOrDefault(station, Batch);
+        return verdict is "PASS" or "FAIL" or "PARTIAL" or "ABORT" or "ERROR" or "SKIP" or "WARN" or "N/A"
+            ? verdict : "N/A";
+    }
+}
 
 /// <summary>
 /// 测试报告生成：PDF + Excel 双格式。
@@ -130,9 +144,15 @@ public static class ReportService
                      (run.Simulated ? " (simulation data)" : "")),
         ("Operator", string.IsNullOrEmpty(run.Operator) ? "—" : run.Operator),
         ("Test Time", $"{run.StartTime:yyyy-MM-dd HH:mm:ss} ~ {run.EndTime:HH:mm:ss}"),
-        ("Counts", $"PASS {run.PassCount} / FAIL {run.FailCount} / WARN {run.WarnCount} / SKIP {run.SkipCount} / Total {run.Results.Count}"),
+        ("Counts", $"PASS {run.PassCount} / FAIL {run.FailCount} / WARN {run.WarnCount} / SKIP {run.SkipCount} / Total {run.TotalCount}"),
         ("Overall Result", run.Overall + (run.Aborted ? " (aborted)" : "")),
         };
+        if (run.ShutdownIncomplete)
+            rows.Add(("Hardware shutdown", "Incomplete. Check power supply and relay state."));
+        if (run.Omitted is { Total: > 0 } omitted)
+            rows.Add(("Retained details", $"{run.Results.Count} of {run.TotalCount} steps. Omitted: PASS {omitted.Pass}, FAIL {omitted.Fail}, WARN {omitted.Warn}, SKIP {omitted.Skip}. See the original test log."));
+        if (run.IncompletePhases > 0 || run.MissingRequiredSteps > 0 || run.UnavailableSteps > 0)
+            rows.Add(("Coverage", $"Incomplete phases: {run.IncompletePhases}, required skips: {run.MissingRequiredSteps}, unavailable steps: {run.UnavailableSteps}"));
         if (provisional)
             rows.Add(("Report Standing", "Provisional. This file is not the final report."));
         if (!string.IsNullOrEmpty(run.PersistenceError))
@@ -687,6 +707,7 @@ public static class ReportService
                 : Path.GetFileName(logDirectory.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar));
         if (string.IsNullOrWhiteSpace(productName)) productName = "TestLog";
 
+        var outcome = ReadOutcome(logDirectory);
         var batchId = Guid.NewGuid();
         var runs = new List<RunRecord>();
         var csvSources = dataFiles.Count > 0 ? dataFiles : failFiles;
@@ -717,7 +738,9 @@ public static class ReportService
                 lastRowTime = rowTime;
 
                 var moduleCol = cols.Length > 5 ? cols[5].Trim() : "";
-                if (stationTag.Length == 0 && moduleCol.Length > 0) stationTag = moduleCol;
+                if (seqIndex == 1 && ModuleFileRegex.Match(moduleCol) is { Success: true } rowModule)
+                    stationTag = $"Module{rowModule.Groups[1].Value}";
+                else if (stationTag.Length == 0 && moduleCol.Length > 0) stationTag = moduleCol;
                 var dutCol = cols.Length > 6 ? cols[6].Trim() : "";
                 if (detectedDut.Length == 0 && dutCol.Length > 0) detectedDut = dutCol;
                 if (cols.Length > 7 && int.TryParse(cols[7].Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out var rNo) && rNo > maxRound)
@@ -775,7 +798,7 @@ public static class ReportService
                 : (stationTag.Length > 0 && slotDuts.TryGetValue(stationTag, out var mappedDut) ? mappedDut : "");
             var runStart = firstRowTime ?? startTime;
             var runEnd = lastRowTime is { } lr && lr >= runStart ? lr : (endTime >= runStart ? endTime : runStart);
-            var aborted = results.Any(r => r.Status == TestStatus.Aborted);
+            var aborted = outcome?.Batch == "ABORT" || results.Any(r => r.Status == TestStatus.Aborted);
             runs.Add(new RunRecord
             {
                 ProductId = productName,
@@ -784,6 +807,8 @@ public static class ReportService
                 Cycle = new TestCycle(batchId, maxRound, Math.Max(totalRounds, maxRound)),
                 TestKind = nameof(TestKind.DV),
                 Station = stationTag,
+                Simulated = outcome?.Simulated ?? false,
+                LogVerdict = outcome?.Resolve(stationTag, results.Any(r => r.Status is TestStatus.Fail or TestStatus.Error)),
                 Mis = mis,
                 SoftwareVersion = sysVersion,
                 StartTime = runStart,
@@ -801,6 +826,9 @@ public static class ReportService
                 ProductName = productName,
                 Mode = RunMode.DvPvAuto,
                 Cycle = new TestCycle(batchId, 1, totalRounds),
+                Simulated = outcome?.Simulated ?? false,
+                Aborted = outcome?.Batch == "ABORT",
+                LogVerdict = outcome?.Resolve("", false),
                 TestKind = nameof(TestKind.DV),
                 SoftwareVersion = sysVersion,
                 StartTime = startTime,
@@ -813,12 +841,22 @@ public static class ReportService
     /// <summary>自动生成的同格式 PDF 文档日志默认归类子目录名。</summary>
     public const string TestLogPdfFolderName = "PDF_Log";
 
+    private const string OutcomeFile = "TestLogOutcome.json";
+    private static TestLogOutcome? ReadOutcome(string directory)
+    {
+        var path = Path.Combine(directory, OutcomeFile);
+        if (!File.Exists(path)) return null;
+        var value = JsonSerializer.Deserialize<TestLogOutcome>(File.ReadAllText(path));
+        return value is { Stations: not null } && !string.IsNullOrWhiteSpace(value.Batch)
+            ? value : throw new InvalidDataException($"Invalid test log outcome: {path}");
+    }
+
     /// <summary>
     /// 从测试日志目录读取每个工位的 CSV 表格（*_Data.csv，若无则回退 *_Fail.csv）与 *_Info.txt，
     /// 生成与 CSV 表格 15 列格式一致的 PDF 文档日志。
     /// 未指定 <paramref name="outputDirectory"/> 时默认归类输出到 <paramref name="logDirectory"/> 下的 <see cref="TestLogPdfFolderName"/> 子目录。
     /// </summary>
-    public static List<string> ExportTestLogToPdf(string logDirectory, string? outputDirectory = null)
+    public static List<string> ExportTestLogToPdf(string logDirectory, string? outputDirectory = null, TestLogOutcome? outcome = null)
     {
         if (string.IsNullOrWhiteSpace(logDirectory) || !Directory.Exists(logDirectory))
             throw new DirectoryNotFoundException($"Test log directory not found: {logDirectory}");
@@ -847,6 +885,16 @@ public static class ReportService
 
         lock (ExportLock)
         {
+            if (outcome is not null)
+            {
+                // 将共同中止和收尾错误写进每个工位的最终判定，保留原始 CSV 中的步骤状态。
+                var final = outcome;
+                outcome = final with { Stations = final.Stations.Keys.ToDictionary(key => key, key => final.Resolve(key, false)) };
+                WritePublished(Path.Combine(logDirectory, OutcomeFile), false,
+                    path => File.WriteAllText(path, JsonSerializer.Serialize(outcome)));
+            }
+            else
+                outcome = ReadOutcome(logDirectory);
             foreach (var csvFile in csvSources)
             {
                 // 优先用测试过程中累计的测试项汇总（含继电器、等待与 CAN 报文）；旧日志没有汇总文件时退回读 CSV
@@ -857,7 +905,7 @@ public static class ReportService
                 var pdfName = Path.GetFileNameWithoutExtension(csvFile) + ".pdf";
                 var pdfPath = Path.Combine(targetDir, pdfName);
                 exported.Add(WritePublished(pdfPath, provisional: false,
-                    path => WriteTestLogTablePdf(meta, Path.GetFileName(csvFile), parsed, path)));
+                    path => WriteTestLogTablePdf(meta, Path.GetFileName(csvFile), parsed, path, outcome)));
                 StepSummaryFile.DeleteQuietly(summaryPath);   // 中间数据，PDF 生成成功后不再保留
             }
 
@@ -873,7 +921,7 @@ public static class ReportService
                     : $"{SanitizeFilePart(meta.ProductName)}_TestLog.pdf";
                 var pdfPath = Path.Combine(targetDir, pdfName);
                 exported.Add(WritePublished(pdfPath, provisional: false,
-                    path => WriteTestLogTablePdf(meta, fallbackSource is not null ? Path.GetFileName(fallbackSource) : pdfName, parsed, path)));
+                    path => WriteTestLogTablePdf(meta, fallbackSource is not null ? Path.GetFileName(fallbackSource) : pdfName, parsed, path, outcome)));
             }
         }
 
@@ -1046,7 +1094,7 @@ public static class ReportService
     /// 输出按测试项汇总的 PDF 文档日志（A4 横向）：每个测试项一行，列出指令 / 响应报文、测试次数、
     /// PASS / FAIL 次数、首次失败时间与轮次、最近一次失败的实测值。逐行明细保留在 CSV 中。
     /// </summary>
-    private static void WriteTestLogTablePdf(TestLogInfoMeta meta, string sourceFileName, StepSummaryFile tableData, string path)
+    private static void WriteTestLogTablePdf(TestLogInfoMeta meta, string sourceFileName, StepSummaryFile tableData, string path, TestLogOutcome? outcome)
     {
         EnsureFonts();
         var doc = new Document();
@@ -1064,7 +1112,8 @@ public static class ReportService
         section.PageSetup.BottomMargin = Unit.FromCentimeter(1.4);
         section.PageSetup.FooterDistance = Unit.FromCentimeter(0.5);
 
-        var modMatch = ModuleFileRegex.Match(sourceFileName);
+        var modMatch = ModuleFileRegex.Match(tableData.FirstStation);
+        if (!modMatch.Success) modMatch = ModuleFileRegex.Match(sourceFileName);
         var stationTag = modMatch.Success ? $"Module{modMatch.Groups[1].Value}" : "";
         if (stationTag.Length == 0 && tableData.TotalRows > 0)
             stationTag = tableData.FirstStation;
@@ -1078,7 +1127,8 @@ public static class ReportService
         var failCount = tableData.FailCount;
         var warnCount = tableData.OtherCount;
         var totalRows = tableData.TotalRows;
-        var overall = failCount > 0 ? "FAIL" : (passCount > 0 ? "PASS" : (totalRows == 0 ? "N/A" : "WARN"));
+        var overall = outcome?.Resolve(stationTag, failCount > 0)
+            ?? (failCount > 0 ? "FAIL" : passCount > 0 ? "PASS" : totalRows == 0 ? "N/A" : "WARN");
 
         var footer = section.Footers.Primary.AddParagraph();
         footer.Format.Alignment = ParagraphAlignment.Center;
@@ -1122,7 +1172,10 @@ public static class ReportService
         AddInfoPair(
             "Test Name", meta.ProductName,
             "Overall Result", overall,
-            overall == "PASS" ? okColor : overall == "FAIL" ? failColor : warnColor);
+            overall == "PASS" ? okColor : overall is "FAIL" or "ERROR" ? failColor : warnColor);
+        if (outcome is not null)
+            AddInfoPair("Data source", outcome.Simulated ? "SIMULATION" : "Hardware",
+                "Batch result", outcome.Batch, outcome.Batch == "PASS" ? okColor : outcome.Batch is "FAIL" or "ERROR" ? failColor : warnColor);
         AddInfoPair(
             "Module / DUT", $"{(stationTag.Length > 0 ? stationTag : "—")} / {dutNo}",
             "Records", $"PASS {passCount} / FAIL {failCount} / OTHER {warnCount} / Total {totalRows}");

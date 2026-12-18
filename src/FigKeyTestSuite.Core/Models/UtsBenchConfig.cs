@@ -632,6 +632,22 @@ public sealed class UtsBenchConfig
             !string.IsNullOrWhiteSpace(x.Alias))?.Alias.Trim()
         ?? fallback;
 
+    /// <summary>
+    /// 工位默认的 FKVCI 通道：一张 CAN / LIN 卡 6 路 CAN + 6 路 LIN，每张卡带 3 个 Module——
+    /// Module m（0 起）用卡 m/3 的 CAN (m%3)*2、(m%3)*2+1 和 LIN m%3。<paramref name="role"/> 为 CAN1 / CAN2 / LIN。
+    /// </summary>
+    public static string DefaultVciChannel(int stationIndex, string role)
+    {
+        var card = stationIndex / 3;
+        var local = stationIndex % 3;
+        return role.ToUpperInvariant() switch
+        {
+            "CAN1" => $"FKVCI:{card}:{local * 2}",
+            "CAN2" => $"FKVCI:{card}:{local * 2 + 1}",
+            _ => $"FKVCI:{card}:{local}",
+        };
+    }
+
     private StationInstrumentBinding CreateDefaultStationBinding(int i)
     {
         var switchBase = string.IsNullOrWhiteSpace(Eth1SwitchIp) ? "192.168.246.201" : Eth1SwitchIp.Trim().TrimEnd('/');
@@ -646,9 +662,9 @@ public sealed class UtsBenchConfig
             DmmChannelSpec = i < Default34922AChannelSpecs.Length ? Default34922AChannelSpecs[i] : "",
             CollectorChannel = i + 1,
             RsuSlot = i + 1,
-            Can1Channel = $"FKVCI:{i / 4}:{(i * 2) % 8}",
-            Can2Channel = $"FKVCI:{i / 4}:{(i * 2 + 1) % 8}",
-            LinChannel = $"FKVCI:{i / 2}:{i % 2}",
+            Can1Channel = DefaultVciChannel(i, "CAN1"),
+            Can2Channel = DefaultVciChannel(i, "CAN2"),
+            LinChannel = DefaultVciChannel(i, "LIN"),
             SwitchPortAddress = $"{switchBase}/{i + 1}",
             DaqDeviceChannel = $"{daqDev}/port{i}",
             LvdsChannel = $"LVDS{i + 1}",

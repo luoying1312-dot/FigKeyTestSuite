@@ -32,7 +32,14 @@ public sealed class RsuChassisContext
     public Func<IEnumerable<(int StationIndex, string Role, string Channel)>> VciBindings { get; init; } = () => [];
     /// <summary>运行状态变化通知源：开始测试时立即关闭本窗口打开的 CAN / LIN 通道。</summary>
     public INotifyPropertyChanged? RunStateSource { get; init; }
+    /// <summary>工程里各 Module 的 CAN1 / CAN2 / LIN 通道绑定（工位索引 0 起），板卡 IO 配置的 CAN / LIN 页签用。</summary>
+    public Func<IReadOnlyList<VciStationBinding>> VciStationBindings { get; init; } = () => [];
+    /// <summary>把 CAN / LIN 页签改好的绑定写回工程并同步到台架工位；成功返回 null，失败返回原因。为 null 时页签只读。</summary>
+    public Func<IReadOnlyList<VciStationBinding>, string?>? ApplyVciStationBindings { get; init; }
 }
+
+/// <summary>一个 Module 的 FKVCI 通道绑定。</summary>
+public sealed record VciStationBinding(int StationIndex, string Can1, string Can2, string Lin);
 
 
 /// <summary>CAN / LIN 收发记录的一行。</summary>

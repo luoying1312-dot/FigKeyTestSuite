@@ -263,8 +263,16 @@ public sealed class DeviceHub : IAsyncDisposable
     private void LoadSimulatedMatrixConfig()
     {
         var bench = Bench;
-        var path = bench?.Rsu?.MatrixIniPath?.Trim();
-        if (bench is null || string.IsNullOrEmpty(path)) return;
+        if (bench is null) return;
+        LoadSimulatedMap(bench, bench.Rsu?.MatrixIniPath, Rsu.LoadMatrixMapFromIni, "matrix");
+        // RsuIo.ini（rsu.ioIniPath）：负载卡 / DIO / PWM 信号也按同一份配置仿真
+        LoadSimulatedMap(bench, bench.Rsu?.IoIniPath, Rsu.LoadIoMapFromIni, "card IO");
+    }
+
+    private static void LoadSimulatedMap(Bench.BenchConfig bench, string? configured, Action<string> load, string what)
+    {
+        var path = configured?.Trim();
+        if (string.IsNullOrEmpty(path)) return;
         try
         {
             if (!Path.IsPathRooted(path))
@@ -272,11 +280,11 @@ public sealed class DeviceHub : IAsyncDisposable
                 if (string.IsNullOrWhiteSpace(bench.FilePath)) return;
                 path = Path.Combine(Path.GetDirectoryName(Path.GetFullPath(bench.FilePath)) ?? "", path);
             }
-            if (File.Exists(path)) Rsu.LoadMatrixMapFromIni(path);
+            if (File.Exists(path)) load(path);
         }
         catch (Exception ex) when (ex is IOException or InvalidDataException or UnauthorizedAccessException or ArgumentException)
         {
-            System.Diagnostics.Trace.TraceWarning($"Simulated RSU kept the default matrix map: {ex.Message}");
+            System.Diagnostics.Trace.TraceWarning($"Simulated RSU kept the default {what} map: {ex.Message}");
         }
     }
 

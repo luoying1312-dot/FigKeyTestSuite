@@ -63,6 +63,9 @@ public partial class UtsRsuChassisWindow : Window
     // 板卡不支持回读的输入值只保存在窗口里（DI / AI / PWM 采集）
     private readonly Dictionary<(byte Pos, byte Ch), bool> _di = new();
     private readonly Dictionary<(byte Pos, byte Ch), double> _ai = new();
+    /// <summary>AI 各通道最近的读数（原始电压），AI 信号视图画曲线用，每路最多 <see cref="AiHistoryMax"/> 个。</summary>
+    private readonly Dictionary<(byte Pos, byte Ch), List<double>> _aiHistory = new();
+    private const int AiHistoryMax = 120;
     private readonly Dictionary<(byte Pos, byte Ch), PwmMeasurement> _pwmi = new();
 
     // 本窗口在实机上改动过的输出，关闭时提示是否断开
@@ -113,6 +116,7 @@ public partial class UtsRsuChassisWindow : Window
         _scan = null;
         _di.Clear();
         _ai.Clear();
+        _aiHistory.Clear();
         _pwmi.Clear();
         if (_unlocked)
         {
@@ -432,6 +436,12 @@ public partial class UtsRsuChassisWindow : Window
     private void OnMatrixConfigClick(object sender, RoutedEventArgs e)
     {
         new UtsRsuMatrixConfigWindow(_context) { Owner = this }.ShowDialog();
+        RebuildAll();
+    }
+
+    private void OnIoConfigClick(object sender, RoutedEventArgs e)
+    {
+        new UtsRsuIoConfigWindow(_context) { Owner = this }.ShowDialog();
         RebuildAll();
     }
 
@@ -875,8 +885,78 @@ public partial class UtsRsuChassisWindow : Window
                 break;
         }
         if (spec is { Kind: not (RsuCardKind.PwmInput or RsuCardKind.AnalogInput) }) hint.Add(Loc.T("Rsu.CacheNote"));
+        // 负载卡 / DIO / PWM 卡：下面列出 RsuIo.ini 里落在这张卡上的脚本信号
+        if (body is not null && spec?.Kind is RsuCardKind.Load or RsuCardKind.DigitalIo or RsuCardKind.PwmOutput or RsuCardKind.PwmInput)
+        {
+            var container = new StackPanel();
+            container.Children.Add(body);
+            container.Children.Add(BuildIoSignalList(slot, spec));
+            body = container;
+        }
         DetailHint.Text = string.Join("  ", hint);
         DetailScroll.Content = body;
+    }
+
+    /// <summary>RsuIo.ini 里落在本槽位板卡上的脚本信号（点位的板卡名与本槽位在 5U.ini 里的板卡名一致）；负载卡 / DIO 点击切换。</summary>
+    private FrameworkElement BuildIoSignalList(RsuSlotInfo slot, RsuCardSpec spec)
+    {
+        var rsu = _rsu!;
+        var names = (slot.ConfiguredName ?? "").Split('/', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries);
+        var points = rsu.GetIoMapSnapshot()
+            .Where(p => names.Any(n => n.Equals(p.CardName, StringComparison.OrdinalIgnoreCase)))
+            .Where(p => _moduleFilter == 0 || p.SlotIndex == _moduleFilter)
+            .ToList();
+        var panel = new StackPanel { Margin = new Thickness(0, 12, 0, 0) };
+        panel.Children.Add(new TextBlock { Text = Loc.T("Rsu.Io.Signals"), Style = (Style)FindResource("SectionTitle"), Margin = new Thickness(0, 0, 0, 6) });
+        if (points.Count == 0)
+        {
+            panel.Children.Add(new TextBlock { Text = Loc.T("Rsu.Io.NoSignalsHere"), Foreground = (Brush)FindResource("Ui.Brush.TextTertiary"), TextWrapping = TextWrapping.Wrap });
+            return panel;
+        }
+        var wrap = FitWrap();
+        foreach (var p in points)
+        {
+            var on = p.Kind switch
+            {
+                RsuIoKind.Load => p.Channel <= spec.Channels && rsu.GetLoadChannelMode(spec.Type, slot.Position, p.Channel) == p.Mode,
+                RsuIoKind.Dio => p.Channel <= spec.Channels && rsu.GetDioOutputPin(slot.Position, p.Channel) != p.ActiveLow,
+                RsuIoKind.PwmOut => rsu.GetPwmOutputState(slot.Position, p.Channel) is { Enabled: true },
+                _ => false,
+            };
+            var chip = new Border
+            {
+                CornerRadius = new CornerRadius(12),
+                BorderThickness = new Thickness(1),
+                BorderBrush = on ? (Brush)FindResource("Ui.Brush.PassBorder") : (Brush)FindResource("BorderBrush"),
+                Background = on ? (Brush)FindResource("Ui.Brush.PassSurface") : (Brush)FindResource("Ui.Brush.SurfaceSubtle"),
+                Padding = new Thickness(8, 3, 10, 3),
+                Margin = new Thickness(0, 0, 6, 6),
+            };
+            var row = new StackPanel { Orientation = Orientation.Horizontal };
+            row.Children.Add(new Ellipse { Width = 9, Height = 9, Margin = new Thickness(0, 0, 6, 0), Fill = on ? LedOn : LedOffLight, Stroke = on ? LedOnBorder : LedOffLightBorder, VerticalAlignment = VerticalAlignment.Center });
+            row.Children.Add(new TextBlock { Text = $"M{p.SlotIndex}", FontWeight = FontWeights.SemiBold, Margin = new Thickness(0, 0, 6, 0), Foreground = (Brush)FindResource("MutedBrush") });
+            row.Children.Add(new TextBlock { Text = p.SignalName, Foreground = (Brush)FindResource("TextBrush") });
+            row.Children.Add(new TextBlock { Text = $"  {p}", FontFamily = (FontFamily)FindResource("Ui.Font.Mono"), Foreground = (Brush)FindResource("Ui.Brush.TextTertiary") });
+            chip.Child = row;
+            var point = p;
+            if (p.Kind is RsuIoKind.Load or RsuIoKind.Dio && p.Channel <= spec.Channels)
+            {
+                chip.Cursor = Cursors.Hand;
+                chip.ToolTip = Loc.F("Rsu.Io.ChipTip", point.SignalName);
+                chip.MouseLeftButtonUp += async (_, _) =>
+                {
+                    if (point.Kind == RsuIoKind.Load) await SetLoadAsync(slot, spec, point.Channel, on ? LxiLoadMode.LoadOff : point.Mode);
+                    else await SetDoAsync(slot, point.Channel, on == point.ActiveLow);
+                };
+            }
+            else
+            {
+                chip.ToolTip = point.Kind is RsuIoKind.PwmOut or RsuIoKind.PwmIn ? Loc.T("Rsu.Io.PwmChipTip") : null;
+            }
+            wrap.Children.Add(chip);
+        }
+        panel.Children.Add(wrap);
+        return panel;
     }
 
     private void AddAction(string text, bool danger, Func<Task> action)
@@ -1433,33 +1513,242 @@ public partial class UtsRsuChassisWindow : Window
 
     // ---------- AI ----------
 
+    private static readonly Brush AiBrush = Frozen("#06B6D4");
+
+    /// <summary>记一次 AI 读数：更新当前值，并追加到该通道的读数历史（超过上限丢掉最早的）。</summary>
+    private void RecordAi(byte pos, byte ch, double volts)
+    {
+        _ai[(pos, ch)] = volts;
+        if (!_aiHistory.TryGetValue((pos, ch), out var list)) _aiHistory[(pos, ch)] = list = new List<double>();
+        list.Add(volts);
+        if (list.Count > AiHistoryMax) list.RemoveRange(0, list.Count - AiHistoryMax);
+    }
+
+    /// <summary>RsuIo.ini 里落在本槽位板卡上的某类点位（点位板卡名与本槽位在 5U.ini 里的板卡名一致）。</summary>
+    private IReadOnlyList<RsuIoPoint> IoPointsOnSlot(RsuSlotInfo slot, RsuIoKind kind)
+    {
+        var names = (slot.ConfiguredName ?? "").Split('/', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries);
+        return _rsu?.GetIoMapSnapshot()
+            .Where(p => p.Kind == kind && names.Any(n => n.Equals(p.CardName, StringComparison.OrdinalIgnoreCase)))
+            .OrderBy(p => p.SlotIndex).ThenBy(p => p.Channel)
+            .ToList() ?? [];
+    }
+
+    private IReadOnlyList<RsuIoPoint> AiPointsOnSlot(RsuSlotInfo slot) => IoPointsOnSlot(slot, RsuIoKind.AiIn);
+
+    /// <summary>信号卡片左上角的 Module 号标签。</summary>
+    private static Border ModuleBadge(int module, Brush brush)
+    {
+        var badge = new Border
+        {
+            CornerRadius = new CornerRadius(4),
+            Background = brush,
+            Padding = new Thickness(5, 0, 5, 1),
+            Margin = new Thickness(0, 0, 6, 0),
+            VerticalAlignment = VerticalAlignment.Center,
+            Child = new TextBlock { Text = $"M{module}", FontSize = 11, FontWeight = FontWeights.SemiBold, Foreground = Brushes.White },
+        };
+        DockPanel.SetDock(badge, Dock.Left);
+        return badge;
+    }
+
+    private Task ReadAiChannelAsync(byte pos, byte ch) =>
+        RunAsync(Loc.F("Rsu.Op.AiRead", pos) + $" CH{ch}", write: false, async (rsu, ct) =>
+        {
+            var r = await rsu.ReadAiVoltageAsync(pos, ch, ct);
+            RecordAi(pos, ch, r);
+            return $"{r:0.000} V";
+        });
+
     private FrameworkElement BuildAiPanel(RsuSlotInfo slot, RsuCardSpec spec)
     {
         var pos = slot.Position;
+        var points = AiPointsOnSlot(slot);
+        var byChannel = points.GroupBy(p => p.Channel).ToDictionary(g => g.Key, g => g.ToList());
+        var root = new StackPanel();
+        // 配置了脚本信号时，信号视图放在上面，下面是全部通道
+        if (points.Count > 0)
+        {
+            root.Children.Add(BuildAiSignalView(slot, points));
+            root.Children.Add(new TextBlock { Text = Loc.F("Rsu.Ai.AllChannels", spec.Channels), Style = (Style)FindResource("SectionTitle"), Margin = new Thickness(0, 6, 0, 4) });
+        }
         var wrap = FitWrap(new Thickness(0, 4, 0, 0));
         for (var c = 1; c <= spec.Channels; c++)
         {
             var ch = (byte)c;
             double? v = _ai.TryGetValue((pos, ch), out var value) ? value : null;
-            var chip = MeterChip(c, v, -10, 10, Frozen("#06B6D4"));
-            chip.ToolTip = Loc.T("Rsu.ClickToRead");
-            chip.MouseLeftButtonUp += async (_, _) =>
-                await RunAsync(Loc.F("Rsu.Op.AiRead", pos) + $" CH{ch}", write: false, async (rsu, ct) =>
-                {
-                    var r = await rsu.ReadAiVoltageAsync(pos, ch, ct);
-                    _ai[(pos, ch)] = r;
-                    return $"{r:0.000} V";
-                });
+            // 通道上配置了脚本信号时在通道号下面标出（M1 Voltage）；有信号的卡上其他通道留一行空白，各行高度一致
+            var caption = byChannel.TryGetValue(ch, out var signals) ? string.Join(", ", signals.Select(p => $"M{p.SlotIndex} {p.SignalName}"))
+                : points.Count > 0 ? "" : null;
+            var chip = MeterChip(c, v, -10, 10, AiBrush, caption: caption);
+            chip.ToolTip = string.IsNullOrEmpty(caption) ? Loc.T("Rsu.ClickToRead") : caption + "\n" + Loc.T("Rsu.ClickToRead");
+            chip.MouseLeftButtonUp += async (_, _) => await ReadAiChannelAsync(pos, ch);
             wrap.Children.Add(chip);
         }
-        return wrap;
+        root.Children.Add(wrap);
+        if (points.Count == 0) root.Children.Add(BuildAiSignalView(slot, points));
+        return root;
+    }
+
+    /// <summary>
+    /// AI 信号视图：按 Module 列出 RsuIo.ini 里落在这张卡上的信号，显示换算后的工程值、原始电压、工程量程条和最近读数曲线。
+    /// 点信号卡片读一次；勾选「自动刷新输入」时每 1.5 s 读一次全部通道，曲线随之更新。
+    /// </summary>
+    private FrameworkElement BuildAiSignalView(RsuSlotInfo slot, IReadOnlyList<RsuIoPoint> points)
+    {
+        var panel = new StackPanel { Margin = new Thickness(0, 12, 0, 0) };
+        var header = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 0, 0, 4) };
+        header.Children.Add(new TextBlock { Text = Loc.T("Rsu.Ai.View"), Style = (Style)FindResource("SectionTitle"), Margin = new Thickness(0, 0, 12, 0), VerticalAlignment = VerticalAlignment.Center });
+        var modules = points.Select(p => p.SlotIndex).Distinct().OrderBy(i => i).ToList();
+        if (modules.Count > 1)
+        {
+            var filter = new ComboBox { Width = 130, Height = 26, VerticalContentAlignment = VerticalAlignment.Center };
+            filter.Items.Add(Loc.T("Rsu.Matrix.AllModules"));
+            foreach (var m in modules) filter.Items.Add($"Module {m}");
+            filter.SelectedIndex = _moduleFilter > 0 && modules.Contains(_moduleFilter) ? modules.IndexOf(_moduleFilter) + 1 : 0;
+            filter.SelectionChanged += (_, _) =>
+            {
+                _moduleFilter = filter.SelectedIndex <= 0 ? 0 : modules[filter.SelectedIndex - 1];
+                RebuildDetail();
+            };
+            header.Children.Add(filter);
+        }
+        panel.Children.Add(header);
+        panel.Children.Add(new TextBlock
+        {
+            Text = points.Count == 0 ? Loc.T("Rsu.Ai.NoSignalsHere") : Loc.F("Rsu.Ai.ViewHint", AiHistoryMax),
+            Foreground = (Brush)FindResource("Ui.Brush.TextTertiary"),
+            TextWrapping = TextWrapping.Wrap,
+            Margin = new Thickness(0, 0, 0, 8),
+        });
+        // 所有信号卡片连排（按 Module、通道排序），卡片标题带 Module 号
+        var wrap = FitWrap();
+        foreach (var p in points.Where(p => _moduleFilter == 0 || p.SlotIndex == _moduleFilter))
+            wrap.Children.Add(AiSignalTile(slot.Position, p));
+        panel.Children.Add(wrap);
+        return panel;
+    }
+
+    private Border AiSignalTile(byte pos, RsuIoPoint p)
+    {
+        double? raw = _ai.TryGetValue((pos, p.Channel), out var r) ? r : null;
+        var history = _aiHistory.TryGetValue((pos, p.Channel), out var h) ? h.Select(p.Scale).ToList() : [];
+        var unit = p.DisplayUnit;
+        var lo = Math.Min(p.Scale(-10), p.Scale(10));
+        var hi = Math.Max(p.Scale(-10), p.Scale(10));
+
+        var tile = new Border
+        {
+            Width = 236,
+            CornerRadius = new CornerRadius(8),
+            BorderThickness = new Thickness(1),
+            BorderBrush = (Brush)FindResource("BorderBrush"),
+            Background = (Brush)FindResource("Ui.Brush.SurfaceSubtle"),
+            Padding = new Thickness(10, 8, 10, 8),
+            Margin = new Thickness(0, 0, 8, 8),
+            Cursor = Cursors.Hand,
+            ToolTip = Loc.T("Rsu.Ai.TileTip"),
+        };
+        tile.MouseLeftButtonUp += async (_, _) => await ReadAiChannelAsync(pos, p.Channel);
+        var stack = new StackPanel();
+        var head = new DockPanel();
+        var chText = new TextBlock { Text = $"CH {p.Channel}", FontFamily = (FontFamily)FindResource("Ui.Font.Mono"), Foreground = (Brush)FindResource("MutedBrush"), VerticalAlignment = VerticalAlignment.Center };
+        DockPanel.SetDock(chText, Dock.Right);
+        head.Children.Add(chText);
+        head.Children.Add(ModuleBadge(p.SlotIndex, AiBrush));
+        head.Children.Add(new TextBlock { Text = p.SignalName, FontWeight = FontWeights.SemiBold, Foreground = (Brush)FindResource("TextBrush"), TextTrimming = TextTrimming.CharacterEllipsis, VerticalAlignment = VerticalAlignment.Center });
+        stack.Children.Add(head);
+        stack.Children.Add(new TextBlock
+        {
+            Text = raw is { } rv ? $"{p.Scale(rv):0.000} {unit}" : Loc.T("Rsu.NotRead"),
+            FontSize = 22,
+            FontWeight = FontWeights.SemiBold,
+            FontFamily = (FontFamily)FindResource("Ui.Font.Mono"),
+            Foreground = (Brush)FindResource("TextBrush"),
+            Margin = new Thickness(0, 2, 0, 0),
+        });
+        stack.Children.Add(new TextBlock
+        {
+            Text = $"{p}" + (raw is { } rv2 ? "  ·  " + Loc.F("Rsu.Ai.Raw", rv2.ToString("0.000", CultureInfo.InvariantCulture)) : ""),
+            FontSize = 11,
+            FontFamily = (FontFamily)FindResource("Ui.Font.Mono"),
+            Foreground = (Brush)FindResource("Ui.Brush.TextTertiary"),
+            TextTrimming = TextTrimming.CharacterEllipsis,
+            Margin = new Thickness(0, 0, 0, 6),
+        });
+        // 工程量程条（AI45 输入 ±10 V 换算后的范围）
+        stack.Children.Add(RangeBar(raw is { } rv3 ? p.Scale(rv3) : null, lo, hi, AiBrush));
+        var scale = new DockPanel { Margin = new Thickness(0, 1, 0, 4) };
+        var hiText = new TextBlock { Text = $"{hi:0.##} {unit}", FontSize = 10, Foreground = (Brush)FindResource("Ui.Brush.TextTertiary") };
+        DockPanel.SetDock(hiText, Dock.Right);
+        scale.Children.Add(hiText);
+        scale.Children.Add(new TextBlock { Text = $"{lo:0.##}", FontSize = 10, Foreground = (Brush)FindResource("Ui.Brush.TextTertiary") });
+        stack.Children.Add(scale);
+        stack.Children.Add(Sparkline(history, 214, 42));
+        stack.Children.Add(new TextBlock
+        {
+            Text = history.Count >= 2
+                ? Loc.F("Rsu.Ai.Stats", history.Min().ToString("0.000", CultureInfo.InvariantCulture), history.Max().ToString("0.000", CultureInfo.InvariantCulture),
+                    history.Average().ToString("0.000", CultureInfo.InvariantCulture), history.Count)
+                : Loc.T("Rsu.Ai.NeedMore"),
+            FontSize = 10,
+            Foreground = (Brush)FindResource("Ui.Brush.TextTertiary"),
+            Margin = new Thickness(0, 3, 0, 0),
+        });
+        tile.Child = stack;
+        return tile;
+    }
+
+    /// <summary>量程条：从 0（不在量程内时从量程端点）画到当前值。</summary>
+    private Grid RangeBar(double? value, double min, double max, Brush barBrush)
+    {
+        var track = new Grid { Height = 6 };
+        track.Children.Add(new Border { CornerRadius = new CornerRadius(3), Background = LedOffLight });
+        if (value is { } v && max > min)
+        {
+            var span = max - min;
+            var zero = Math.Clamp((0 - min) / span, 0, 1);
+            var at = Math.Clamp((v - min) / span, 0, 1);
+            var left = Math.Min(zero, at);
+            var width = Math.Abs(at - zero);
+            var bar = new Border { CornerRadius = new CornerRadius(3), Background = barBrush, HorizontalAlignment = HorizontalAlignment.Left };
+            track.SizeChanged += (_, e) =>
+            {
+                bar.Margin = new Thickness(e.NewSize.Width * left, 0, 0, 0);
+                bar.Width = Math.Max(2, e.NewSize.Width * width);
+            };
+            track.Children.Add(bar);
+        }
+        return track;
+    }
+
+    /// <summary>读数曲线：按历史读数的最小 / 最大值上下留白缩放，最后一个点加圆点。</summary>
+    private FrameworkElement Sparkline(IReadOnlyList<double> values, double width, double height)
+    {
+        var canvas = new Canvas { Width = width, Height = height, Background = (Brush)FindResource("PanelBrush"), ClipToBounds = true };
+        if (values.Count < 2) return new Border { Child = canvas, BorderBrush = (Brush)FindResource("BorderBrush"), BorderThickness = new Thickness(1), CornerRadius = new CornerRadius(4) };
+        var min = values.Min();
+        var max = values.Max();
+        var span = max - min;
+        if (span < 1e-9) { min -= 0.5; max += 0.5; span = 1; }
+        const double pad = 4;
+        double X(int i) => pad + (width - 2 * pad) * i / (values.Count - 1);
+        double Y(double v) => height - pad - (height - 2 * pad) * (v - min) / span;
+        var line = new Polyline { Stroke = AiBrush, StrokeThickness = 1.6, StrokeLineJoin = PenLineJoin.Round };
+        for (var i = 0; i < values.Count; i++) line.Points.Add(new Point(X(i), Y(values[i])));
+        canvas.Children.Add(line);
+        var last = new Ellipse { Width = 6, Height = 6, Fill = AiBrush };
+        Canvas.SetLeft(last, X(values.Count - 1) - 3);
+        Canvas.SetTop(last, Y(values[^1]) - 3);
+        canvas.Children.Add(last);
+        return new Border { Child = canvas, BorderBrush = (Brush)FindResource("BorderBrush"), BorderThickness = new Thickness(1), CornerRadius = new CornerRadius(4) };
     }
 
     private Task ReadAllAiAsync(RsuSlotInfo slot, RsuCardSpec spec, bool quiet) =>
         RunAsync(Loc.F("Rsu.Op.AiRead", slot.Position), write: false, async (rsu, ct) =>
         {
             for (var c = 1; c <= spec.Channels; c++)
-                _ai[(slot.Position, (byte)c)] = await rsu.ReadAiVoltageAsync(slot.Position, (byte)c, ct);
+                RecordAi(slot.Position, (byte)c, await rsu.ReadAiVoltageAsync(slot.Position, (byte)c, ct));
             return quiet ? Loc.F("Rsu.Polled", Loc.F("Rsu.Op.AiRead", slot.Position)) : Loc.F("Rsu.ReadCount", spec.Channels);
         }, quiet);
 
@@ -1471,13 +1760,21 @@ public partial class UtsRsuChassisWindow : Window
         var pos = slot.Position;
         if (_aoChannel < 1 || _aoChannel > spec.Channels) _aoChannel = 1;
         var root = new StackPanel { Margin = new Thickness(0, 4, 0, 0) };
+        // 配置了脚本信号时，AO 信号视图放在上面，下面是全部通道和手动输出
+        var points = IoPointsOnSlot(slot, RsuIoKind.AoOut);
+        var byChannel = points.GroupBy(p => p.Channel).ToDictionary(g => g.Key, g => g.ToList());
+        root.Children.Add(BuildAoSignalView(slot, points));
+        if (points.Count > 0)
+            root.Children.Add(new TextBlock { Text = Loc.F("Rsu.Ai.AllChannels", spec.Channels), Style = (Style)FindResource("SectionTitle"), Margin = new Thickness(0, 6, 0, 4) });
         var wrap = FitWrap();
         for (var c = 1; c <= spec.Channels; c++)
         {
             var ch = (byte)c;
             var v = rsu.GetAoVoltage(pos, ch);
-            var chip = MeterChip(c, v, 0, 10, Frozen("#14B8A6"), selected: _aoChannel == ch);
-            chip.ToolTip = Loc.T("Rsu.Ao.ChipTip");
+            var caption = byChannel.TryGetValue(ch, out var signals) ? string.Join(", ", signals.Select(p => $"M{p.SlotIndex} {p.SignalName}"))
+                : points.Count > 0 ? "" : null;
+            var chip = MeterChip(c, v, 0, 10, AoBrush, selected: _aoChannel == ch, caption: caption);
+            chip.ToolTip = string.IsNullOrEmpty(caption) ? Loc.T("Rsu.Ao.ChipTip") : caption + "\n" + Loc.T("Rsu.Ao.ChipTip");
             chip.MouseLeftButtonUp += (_, _) =>
             {
                 _aoChannel = ch;
@@ -1502,15 +1799,150 @@ public partial class UtsRsuChassisWindow : Window
                 SetStatus(Loc.T("Rsu.Invalid.Volt"));
                 return;
             }
-            await RunAsync(Loc.F("Rsu.Op.AoSet", pos, ch, volts.ToString("0.###", CultureInfo.InvariantCulture)), write: true, async (r, ct) =>
-            {
-                await TrackedWriteAsync(slot, ch, volts > 0, () => r.SetAoVoltageAsync(pos, ch, volts, ct));
-                return null;
-            });
+            await SetAoAsync(slot, ch, volts);
         };
         editor.Children.Add(set);
         root.Children.Add(editor);
         return root;
+    }
+
+    private static readonly Brush AoBrush = Frozen("#14B8A6");
+
+    private Task SetAoAsync(RsuSlotInfo slot, byte ch, double volts) =>
+        RunAsync(Loc.F("Rsu.Op.AoSet", slot.Position, ch, volts.ToString("0.###", CultureInfo.InvariantCulture)), write: true, async (r, ct) =>
+        {
+            await TrackedWriteAsync(slot, ch, volts > 0, () => r.SetAoVoltageAsync(slot.Position, ch, volts, ct));
+            return null;
+        });
+
+    /// <summary>
+    /// AO 信号视图：RsuIo.ini 里落在这张卡上的 AO 信号卡片（当前输出、0–10 V 条、接通 / 断开按钮）；
+    /// 同一信号配了 AI 通道时显示回读值和偏差，可点「回读」读一次。没有配置时只显示提示。
+    /// </summary>
+    private FrameworkElement BuildAoSignalView(RsuSlotInfo slot, IReadOnlyList<RsuIoPoint> points)
+    {
+        var panel = new StackPanel { Margin = new Thickness(0, 0, 0, 6) };
+        var header = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 0, 0, 4) };
+        header.Children.Add(new TextBlock { Text = Loc.T("Rsu.Ao.View"), Style = (Style)FindResource("SectionTitle"), Margin = new Thickness(0, 0, 12, 0), VerticalAlignment = VerticalAlignment.Center });
+        var modules = points.Select(p => p.SlotIndex).Distinct().OrderBy(i => i).ToList();
+        if (modules.Count > 1)
+        {
+            var filter = new ComboBox { Width = 130, Height = 26, VerticalContentAlignment = VerticalAlignment.Center };
+            filter.Items.Add(Loc.T("Rsu.Matrix.AllModules"));
+            foreach (var m in modules) filter.Items.Add($"Module {m}");
+            filter.SelectedIndex = _moduleFilter > 0 && modules.Contains(_moduleFilter) ? modules.IndexOf(_moduleFilter) + 1 : 0;
+            filter.SelectionChanged += (_, _) =>
+            {
+                _moduleFilter = filter.SelectedIndex <= 0 ? 0 : modules[filter.SelectedIndex - 1];
+                RebuildDetail();
+            };
+            header.Children.Add(filter);
+        }
+        panel.Children.Add(header);
+        panel.Children.Add(new TextBlock
+        {
+            Text = points.Count == 0 ? Loc.T("Rsu.Ao.NoSignalsHere") : Loc.T("Rsu.Ao.ViewHint"),
+            Foreground = (Brush)FindResource("Ui.Brush.TextTertiary"),
+            TextWrapping = TextWrapping.Wrap,
+            Margin = new Thickness(0, 0, 0, 8),
+        });
+        var wrap = FitWrap();
+        foreach (var p in points.Where(p => _moduleFilter == 0 || p.SlotIndex == _moduleFilter))
+            wrap.Children.Add(AoSignalTile(slot, p));
+        panel.Children.Add(wrap);
+        return panel;
+    }
+
+    private Border AoSignalTile(RsuSlotInfo slot, RsuIoPoint p)
+    {
+        var rsu = _rsu!;
+        var current = p.Channel <= 15 ? rsu.GetAoVoltage(slot.Position, p.Channel) : null;
+        var tile = new Border
+        {
+            Width = 236,
+            CornerRadius = new CornerRadius(8),
+            BorderThickness = new Thickness(1),
+            BorderBrush = current is > 0 ? AoBrush : (Brush)FindResource("BorderBrush"),
+            Background = (Brush)FindResource("Ui.Brush.SurfaceSubtle"),
+            Padding = new Thickness(10, 8, 10, 8),
+            Margin = new Thickness(0, 0, 8, 8),
+        };
+        var stack = new StackPanel();
+        var head = new DockPanel();
+        var chText = new TextBlock { Text = $"CH {p.Channel}", FontFamily = (FontFamily)FindResource("Ui.Font.Mono"), Foreground = (Brush)FindResource("MutedBrush"), VerticalAlignment = VerticalAlignment.Center };
+        DockPanel.SetDock(chText, Dock.Right);
+        head.Children.Add(chText);
+        head.Children.Add(ModuleBadge(p.SlotIndex, AoBrush));
+        head.Children.Add(new TextBlock { Text = p.SignalName, FontWeight = FontWeights.SemiBold, Foreground = (Brush)FindResource("TextBrush"), TextTrimming = TextTrimming.CharacterEllipsis, VerticalAlignment = VerticalAlignment.Center });
+        stack.Children.Add(head);
+        stack.Children.Add(new TextBlock
+        {
+            Text = current is { } v ? $"{v:0.000} V" : Loc.T("Rsu.Ao.NotSet"),
+            FontSize = current is null ? 16 : 22,
+            FontWeight = FontWeights.SemiBold,
+            FontFamily = (FontFamily)FindResource("Ui.Font.Mono"),
+            Foreground = (Brush)FindResource(current is null ? "MutedBrush" : "TextBrush"),
+            Margin = new Thickness(0, current is null ? 6 : 2, 0, current is null ? 4 : 0),
+        });
+        stack.Children.Add(new TextBlock
+        {
+            Text = p.ToString(),
+            FontSize = 11,
+            FontFamily = (FontFamily)FindResource("Ui.Font.Mono"),
+            Foreground = (Brush)FindResource("Ui.Brush.TextTertiary"),
+            Margin = new Thickness(0, 0, 0, 6),
+        });
+        stack.Children.Add(RangeBar(current, 0, RsuIoConfig.AoMaxVolts, AoBrush));
+        var scale = new DockPanel { Margin = new Thickness(0, 1, 0, 6) };
+        var hiText = new TextBlock { Text = $"{RsuIoConfig.AoMaxVolts:0} V", FontSize = 10, Foreground = (Brush)FindResource("Ui.Brush.TextTertiary") };
+        DockPanel.SetDock(hiText, Dock.Right);
+        scale.Children.Add(hiText);
+        scale.Children.Add(new TextBlock { Text = "0", FontSize = 10, Foreground = (Brush)FindResource("Ui.Brush.TextTertiary") });
+        stack.Children.Add(scale);
+
+        // 接通 / 断开（与脚本 Relay 信号-T / -F 输出相同的电压）
+        var buttons = new StackPanel { Orientation = Orientation.Horizontal };
+        foreach (var (text, volts) in new[] { (Loc.F("Rsu.Ao.On", p.AoOn.ToString("0.###", CultureInfo.InvariantCulture)), p.AoOn), (Loc.F("Rsu.Ao.Off", p.AoOff.ToString("0.###", CultureInfo.InvariantCulture)), p.AoOff) })
+        {
+            var button = new Button { Content = text, Style = (Style)FindResource("ToolButton"), Height = 26, Padding = new Thickness(8, 0, 8, 0), Margin = new Thickness(0, 0, 6, 0), FontSize = 11 };
+            var target = volts;
+            button.Click += async (_, _) =>
+            {
+                if (p.Channel > 15)
+                {
+                    SetStatus(Loc.F("Rsu.Matrix.OutOfRange", p));
+                    return;
+                }
+                await SetAoAsync(slot, p.Channel, target);
+            };
+            buttons.Children.Add(button);
+        }
+        stack.Children.Add(buttons);
+
+        // 同一信号配了 AI 通道：显示回读（工程值）和与当前输出的偏差
+        var ai = rsu.FindIoRoutes(p.SlotIndex, p.SignalName).FirstOrDefault(x => x.Kind == RsuIoKind.AiIn);
+        if (ai.Card is not null)
+        {
+            var row = new DockPanel { Margin = new Thickness(0, 6, 0, 0) };
+            var hasPos = rsu.TryResolveIoCard(ai, out _, out var aiPos);
+            var read = new Button { Content = Loc.T("Rsu.Ao.Readback"), Style = (Style)FindResource("ToolButton"), Height = 24, Padding = new Thickness(8, 0, 8, 0), FontSize = 11, IsEnabled = hasPos };
+            read.Click += async (_, _) => await ReadAiChannelAsync(aiPos, ai.Channel);
+            DockPanel.SetDock(read, Dock.Right);
+            row.Children.Add(read);
+            string text;
+            if (hasPos && _ai.TryGetValue((aiPos, ai.Channel), out var raw))
+            {
+                var value = ai.Scale(raw);
+                text = Loc.F("Rsu.Ao.ReadbackValue", $"{ai.CardName}:CH{ai.Channel}", $"{value:0.000} {ai.DisplayUnit}");
+                if (current is { } set && ai.DisplayUnit == "V")
+                    text += "  " + Loc.F("Rsu.Ao.Deviation", (value - set).ToString("+0.000;-0.000;0.000", CultureInfo.InvariantCulture));
+            }
+            else text = Loc.F("Rsu.Ao.ReadbackValue", $"{ai.CardName}:CH{ai.Channel}", Loc.T("Rsu.NotRead"));
+            row.Children.Add(new TextBlock { Text = text, FontSize = 11, Foreground = (Brush)FindResource("MutedBrush"), TextWrapping = TextWrapping.Wrap, VerticalAlignment = VerticalAlignment.Center });
+            stack.Children.Add(row);
+        }
+        tile.Child = stack;
+        return tile;
     }
 
     // ============================ 通用小部件 ============================
@@ -1572,7 +2004,7 @@ public partial class UtsRsuChassisWindow : Window
         return chip;
     }
 
-    private Border MeterChip(int channel, double? volts, double min, double max, Brush barBrush, bool selected = false)
+    private Border MeterChip(int channel, double? volts, double min, double max, Brush barBrush, bool selected = false, string? caption = null)
     {
         var chip = new Border
         {
@@ -1589,6 +2021,19 @@ public partial class UtsRsuChassisWindow : Window
         var head = new DockPanel();
         head.Children.Add(new TextBlock { Text = $"CH {channel}", FontWeight = FontWeights.SemiBold, Foreground = (Brush)FindResource("MutedBrush") });
         stack.Children.Add(head);
+        if (caption is not null)
+        {
+            // 通道上配置的脚本信号（如 M1 Voltage）；空串只占一行，保持高度一致
+            if (caption.Length > 0) chip.BorderBrush = selected ? AccentStroke : barBrush;
+            stack.Children.Add(new TextBlock
+            {
+                Text = caption,
+                FontSize = 10,
+                Foreground = barBrush,
+                FontWeight = FontWeights.SemiBold,
+                TextTrimming = TextTrimming.CharacterEllipsis,
+            });
+        }
         stack.Children.Add(new TextBlock
         {
             Text = volts is { } v ? $"{v:0.000} V" : Loc.T("Rsu.NotRead"),
@@ -1900,7 +2345,22 @@ public partial class UtsRsuChassisWindow : Window
         }
         if (positions.TryGetValue("AO15-1", out var ao)) await rsu.SetAoVoltageAsync(ao, 2, 3.3);
         if (positions.TryGetValue("AI45-1", out var ai))
-            for (byte ch = 1; ch <= 45; ch++) _ai[(ai, ch)] = await rsu.ReadAiVoltageAsync(ai, ch);
+        {
+            // 仿真：各通道给不同的电压并连读几轮，AI 信号视图里能看到读数曲线
+            for (var round = 0; round < 24; round++)
+                for (byte ch = 1; ch <= 45; ch++)
+                {
+                    rsu.SetSimulatedAiVoltage(ai, ch, Math.Round(1.2 + ch * 0.17 + 0.08 * Math.Sin(round / 3.0 + ch), 3));
+                    RecordAi(ai, ch, await rsu.ReadAiVoltageAsync(ai, ch));
+                }
+        }
+        // AO：接通 M1 VREF（CH1），VSENSE（CH8）输出 2.5 V；仿真里回环到同名 AI 通道（CH9），读一次作为回读
+        if (positions.TryGetValue("AO15-1", out var ao2))
+        {
+            await rsu.SetAoVoltageAsync(ao2, 1, 5);
+            await rsu.SetAoVoltageAsync(ao2, 8, 2.5);
+            if (positions.TryGetValue("AI45-1", out var ai2)) RecordAi(ai2, 9, await rsu.ReadAiVoltageAsync(ai2, 9));
+        }
         _scan = await rsu.ScanCardsAsync();
 
         // CAN / LIN 卡只在仿真时演示：打开 CAN1 和 LIN1，放几条示例报文
@@ -1932,8 +2392,13 @@ public partial class UtsRsuChassisWindow : Window
     }
 
     /// <summary>手册截图：按 5U.ini 板卡名选中一张卡。</summary>
-    internal void SelectDemoCard(string cardName)
+    internal void SelectDemoCard(string cardName, bool scrollToEnd = false)
     {
         if (_rsu?.GetCardPositionsSnapshot().TryGetValue(cardName, out var pos) == true) SelectSlot(pos);
+        if (scrollToEnd)
+        {
+            DetailScroll.UpdateLayout();
+            DetailScroll.ScrollToEnd();
+        }
     }
 }

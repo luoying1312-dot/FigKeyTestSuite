@@ -108,9 +108,11 @@ public sealed class UdsVersionsExecutor : ITestExecutor
         var uds = ctx.RequireUds();
         var dids = item.Params["dids"] as JsonArray ?? throw new TestSetupException("The dids parameter is unconfigured");
         var unconfigured = 0;
+        var missingReference = 0;
         foreach (var node in dids.OfType<JsonObject>())
         {
             var did = node.GetInt("did", 0);
+            if (did == 0xF189) ctx.Run.SoftwareVersion = "";
             var key = did.ToString("X4");
             var name = $"{node.GetString("name", "DID")} ({key})";
             var judge = node.GetBool("judge", false);
@@ -145,7 +147,7 @@ public sealed class UdsVersionsExecutor : ITestExecutor
             if (matchF189)
             {
                 var f189 = ctx.Run.SoftwareVersion;
-                if (string.IsNullOrWhiteSpace(f189)) unconfigured++;
+                if (string.IsNullOrWhiteSpace(f189)) missingReference++;
                 result.Measurements.Add(Measurement.Text($"{name} vs F189", value,
                     string.IsNullOrWhiteSpace(f189) ? "Read F189 first" : f189,
                     string.IsNullOrWhiteSpace(f189) ? null : string.Equals(f189, value, StringComparison.OrdinalIgnoreCase)));
@@ -172,10 +174,14 @@ public sealed class UdsVersionsExecutor : ITestExecutor
         result.JudgeFromMeasurements(result.Measurements.Any(m => m.Pass.HasValue)
             ? "Version checks passed"
             : "Version and traceability data recorded");
-        if (result.Status == TestStatus.Pass && unconfigured > 0)
+        if (result.Status == TestStatus.Pass && (unconfigured > 0 || missingReference > 0))
         {
             result.Status = TestStatus.Warn;
-            result.Message = $"{unconfigured} version checks require a Master File value or a prior F189 reading";
+            result.Message = string.Join(". ", new[]
+            {
+                unconfigured > 0 ? $"Missing Master File values: {unconfigured}" : null,
+                missingReference > 0 ? $"Missing successful F189 reading: {missingReference}" : null
+            }.Where(s => s is not null));
         }
     }
 
@@ -197,6 +203,7 @@ public sealed class UdsBootCounterExecutor : ITestExecutor
     {
         result.Section = "bootcounter";
         var mode = item.Params.GetString("mode", "start");
+        if (mode != "end") ctx.State.Remove(StateKey);
         var names = ctx.Profile.BootCounters;
         var data = await ctx.RequireUds().ReadDidAsync(ctx.Profile.BootCounterDid, ct, result.Raw).ConfigureAwait(false);
         var expectedBytes = item.Params.GetInt("expected_bytes", 0);

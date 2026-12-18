@@ -58,6 +58,7 @@ public sealed class SharedBenchCoordinator
     private readonly Dictionary<int, Task> _powerRounds = new();
     private readonly Dictionary<int, int> _stationSweepRound = new();
     private readonly Dictionary<int, SweepRoundState> _sweepRounds = new();
+    private int _nextSweepRound;
     private Task? _legacyPowerCycle;
     private int _poweredStations;
     private int _powerCycleCount;
@@ -301,6 +302,7 @@ public sealed class SharedBenchCoordinator
             _stationPowerRound.Clear();
             _powerRounds.Clear();
             _stationSweepRound.Clear();
+            _nextSweepRound = 0;
             _sweepRounds.Clear();
             _stationVoltageRound.Clear();
             _voltageRounds.Clear();
@@ -472,7 +474,8 @@ public sealed class SharedBenchCoordinator
             ct.ThrowIfCancellationRequested();
             runCt = _runCancellation;
             runCt.ThrowIfCancellationRequested();
-            roundIndex = _stationSweepRound.GetValueOrDefault(station);
+            // 调试暂停期间可能已执行多轮，重新加入的工位必须等待下一次真实扫描。
+            roundIndex = Math.Max(_nextSweepRound, _stationSweepRound.GetValueOrDefault(station));
             _stationSweepRound[station] = roundIndex + 1;
             if (!_sweepRounds.TryGetValue(roundIndex, out round!))
             {
@@ -523,10 +526,21 @@ public sealed class SharedBenchCoordinator
             // 只要仍在运行的参与工位都已经到达或越过了该轮次，就可以启动该轮次扫描
             if (!_participants.All(p => round.Arrived.Contains(p) || _stationSweepRound.GetValueOrDefault(p) > roundIndex)) continue;
             round.Started = true;
+            _nextSweepRound = Math.Max(_nextSweepRound, roundIndex + 1);
             var runToken = _runCancellation;
             _ = Task.Run(async () =>
             {
-                try { round.Tcs.TrySetResult(await DoSweepAsync(round, powered, runToken).ConfigureAwait(false)); }
+                try
+                {
+                    var result = await DoSweepAsync(round, powered, runToken).ConfigureAwait(false);
+                    lock (_sync)
+                    {
+                        // 所有等待者已持有同一任务。成功后清理缓存，异常任务留给收尾检查。
+                        if (ReferenceEquals(_sweepRounds.GetValueOrDefault(roundIndex), round))
+                            _sweepRounds.Remove(roundIndex);
+                        round.Tcs.TrySetResult(result);
+                    }
+                }
                 catch (OperationCanceledException) when (runToken.IsCancellationRequested)
                 {
                     round.Tcs.TrySetCanceled(runToken);

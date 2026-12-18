@@ -46,6 +46,8 @@
                     <Button x:Name="RefreshButton" Content="{loc:Tr Rsu.Refresh}" Click="OnRefreshClick" Style="{StaticResource CompactButton}" />
                     <Button x:Name="MatrixConfigButton" Content="{loc:Tr Rsu.Mx.Open}" Click="OnMatrixConfigClick" Style="{StaticResource CompactButton}"
                             ToolTip="{loc:Tr Rsu.Mx.OpenTip}" />
+                    <Button x:Name="IoConfigButton" Content="{loc:Tr Rsu.Io.Open}" Click="OnIoConfigClick" Style="{StaticResource CompactButton}"
+                            ToolTip="{loc:Tr Rsu.Io.OpenTip}" />
                     <CheckBox x:Name="UnlockCheck" Content="{loc:Tr Rsu.Unlock}" VerticalAlignment="Center" Margin="6,0,14,0"
                               Click="OnUnlockClick" FontWeight="SemiBold" />
                     <CheckBox x:Name="AutoPollCheck" Content="{loc:Tr Rsu.AutoPoll}" VerticalAlignment="Center" Margin="0,0,14,0" />

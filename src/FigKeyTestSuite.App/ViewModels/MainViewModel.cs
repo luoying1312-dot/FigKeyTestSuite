@@ -941,6 +941,7 @@ public partial class MainViewModel : ObservableObject
 
     partial void OnIsRunningChanged(bool value)
     {
+        if (value) AgentRunStarts++;
         StartCommand.NotifyCanExecuteChanged();
         LoadHistoryCommand.NotifyCanExecuteChanged();
         RefreshRunNodeCommand();
@@ -1031,6 +1032,8 @@ public partial class MainViewModel : ObservableObject
         var aborted = 0;
         var skipped = 0;
         var partialRounds = 0;
+        var partialModules = new HashSet<int>();
+        var logSimulated = IsSimulationActive;
         var unsavedRuns = 0;
         IReadOnlyList<RunRecord>? lastRuns = null;
         StationManager.DvBatch? stationBatch = null;
@@ -1141,6 +1144,9 @@ public partial class MainViewModel : ObservableObject
                 }
                 if (!dv)
                     foreach (var run in lastRuns) CountFinalResult(run);
+                else
+                    foreach (var station in _runStations)
+                        if (station.Overall == "PARTIAL") partialModules.Add(station.Index);
                 if (lastRuns.Count > 0)
                 {
                     _lastBatchRuns = lastRuns.ToList();
@@ -1282,6 +1288,7 @@ public partial class MainViewModel : ObservableObject
                         {
                             RunInfoText += Loc.T("Run.HardwareShutdownIncomplete");
                             OverallText = "ERROR";
+                            await RecordShutdownFailureAsync(lastRuns);
                         }
                     }
                 }
@@ -1304,7 +1311,7 @@ public partial class MainViewModel : ObservableObject
                         _runCompletion = null;
                         completion.TrySetResult();
                         // 硬件已断电、界面已退出“测试中”：后台生成 PDF 文档日志，不阻塞断电，也不占用下一次测试
-                        StartBackgroundPdfExport(savedLogDir);
+                        StartBackgroundPdfExport(savedLogDir, logSimulated, partialModules: partialModules);
                     }
                 }
             }
@@ -1719,7 +1726,8 @@ public partial class MainViewModel : ObservableObject
         HistoryDetailTitle = $"{source} · {run.StartTime:yyyy-MM-dd HH:mm:ss} · {run.ProductName} · {RunModeLabel(run.Mode, run.TestKind)}" +
             (string.IsNullOrEmpty(run.Station) ? "" : $" · {run.Station}") +
             (run.Cycle is null ? "" : $" · {RoundLabel(run.Cycle)}") +
-            $" · {SelectedHistory.VerdictDisplay}  (PASS {run.PassCount} / FAIL {run.FailCount} / WARN {run.WarnCount})";
+            $" · {SelectedHistory.VerdictDisplay}  (PASS {run.PassCount} / FAIL {run.FailCount} / WARN {run.WarnCount})" +
+            (run.Omitted is null ? "" : Loc.F("Main.History.Retained", run.Results.Count, run.TotalCount));
         SelectedTab = ResultsTabIndex;
     }
 

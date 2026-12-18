@@ -268,6 +268,12 @@ public sealed partial class ScriptLabViewExecutor : ITestExecutor
             return;
         }
 
+        if (lvType.Equals("AO", StringComparison.OrdinalIgnoreCase))
+        {
+            await ExecuteAoAsync(command, min, max, unit, violate, result, ctx, ct).ConfigureAwait(false);
+            return;
+        }
+
         if (lvType.Equals("RTC", StringComparison.OrdinalIgnoreCase))
         {
             double delta;

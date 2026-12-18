@@ -52,6 +52,23 @@ public partial class App : Application
             }
             return;
         }
+        if (e.Args.Length >= 1 && e.Args[0] == "--mcp-stdio")
+        {
+            // stdio 转接：给只支持 stdio 的 AI 客户端用，转发到本机已运行软件的 AI 接口，不打开窗口
+            ShutdownMode = ShutdownMode.OnExplicitShutdown;
+            int code;
+            try
+            {
+                code = await RunMcpStdioBridgeAsync(e.Args);
+            }
+            catch (Exception ex)
+            {
+                RecordAppException("OnStartup.McpStdio", ex, isTerminating: true);
+                code = 1;
+            }
+            Environment.Exit(code);
+            return;
+        }
         base.OnStartup(e);
         FigKeyTestSuite.App.Localization.Loc.Instance.LoadSavedLanguage();
         RegisterGlobalExceptionHandlers();
@@ -153,6 +170,7 @@ public partial class App : Application
             if (exit) window.Close();
             return;
         }
+        await StartMcpHostAsync(vm);
 
         if (demo is null && shot is null && editor is null && manualShot is null && docShots is null && nimaxShot is null) return;
         try
@@ -338,6 +356,48 @@ public partial class App : Application
         }
     }
 
+    /// <summary>按 mcp_settings.json 启动 AI 接口（默认关闭）。启动失败只记日志，不影响软件使用。</summary>
+    private async Task StartMcpHostAsync(MainViewModel vm)
+    {
+        try
+        {
+            var host = new FigKeyTestSuite.App.Agent.AppMcpHost(vm, Dispatcher);
+            vm.McpHost = host;
+            Exit += (_, _) =>
+            {
+                try { host.DisposeAsync().AsTask().Wait(TimeSpan.FromSeconds(2)); }
+                catch (Exception ex) { RecordAppException("Exit.McpHost", ex); }
+            };
+            await host.StartAsync();
+        }
+        catch (Exception ex)
+        {
+            RecordAppException("OnStartup.McpHost", ex);
+        }
+    }
+
+    /// <summary>
+    /// "FigKey Test Suite.exe" --mcp-stdio [--port N]：标准输入输出上的 MCP 转接。
+    /// 端口和令牌每条消息都从本机的 mcp_settings.json 重新读取（与软件同一个数据目录，受 FIGKEY_DATA_DIR 影响）。
+    /// </summary>
+    private static async Task<int> RunMcpStdioBridgeAsync(string[] args)
+    {
+        int? port = null;
+        for (var i = 1; i < args.Length - 1; i++)
+            if (args[i] == "--port" && int.TryParse(args[i + 1], NumberStyles.Integer, CultureInfo.InvariantCulture, out var p) &&
+                FigKeyTestSuite.Core.Mcp.McpSettings.IsValidPort(p))
+                port = p;
+        var utf8 = new System.Text.UTF8Encoding(false);
+        using var input = new StreamReader(Console.OpenStandardInput(), utf8);
+        await using var output = new StreamWriter(Console.OpenStandardOutput(), utf8) { AutoFlush = true, NewLine = "\n" };
+        return await FigKeyTestSuite.Core.Mcp.McpStdioBridge.RunAsync(
+            input,
+            output,
+            () => new Uri($"http://127.0.0.1:{port ?? FigKeyTestSuite.Core.Mcp.McpSettings.Load().Port}{FigKeyTestSuite.Core.Mcp.McpServer.Endpoint}"),
+            () => FigKeyTestSuite.Core.Mcp.McpSettings.Load().Token,
+            CancellationToken.None);
+    }
+
     private void RegisterGlobalExceptionHandlers()
     {
         DispatcherUnhandledException += (_, args) =>
@@ -417,13 +477,6 @@ public partial class App : Application
         login.SelectAdminRoleForScreenshot();
         await SaveDocWindowAsync(window, login, Path.Combine(directory, "11-user-login.png"));
 
-        var relay = new UtsDisplayRelayWindow(() => vm.ActiveDisplayRsu, () => vm.IsRunning)
-        {
-            // 为继电器矩阵的标题和状态文字留出空间。
-            Width = 1080,
-        };
-        await SaveDocWindowAsync(window, relay, Path.Combine(directory, "09-display-relay.png"));
-
         // RSU 机箱可视化控制：仿真机箱上接通几个点位后截图（选中主矩阵卡）
         var chassisContext = vm.CreateRsuChassisContext();
         // 截图不碰实机：台架配置启用了 RSU 时改用一个独立的仿真客户端（否则打开窗口会广播扫描真实机箱）
@@ -437,7 +490,21 @@ public partial class App : Application
             IsSimulation = () => true,
             Bench = chassisContext.Bench,
             VciBindings = chassisContext.VciBindings,
+            VciStationBindings = chassisContext.VciStationBindings,
+            // 截图里 CAN / LIN 页签显示为可编辑；截图流程不会点保存
+            ApplyVciStationBindings = _ => null,
         };
+        // 负载卡 / DIO / PWM 卡没有 RsuIo.ini 时用示例配置，截图里能看到卡上的脚本信号（只改仿真客户端）
+        if (shotContext.Rsu() is { Simulated: true } shotRsu && shotRsu.GetIoMapSnapshot().Count == 0)
+            shotRsu.ApplyIoPoints([
+                .. FigKeyTestSuite.Core.Comm.Rsu.RsuIoConfig.Example(),
+                // AI 信号视图的示例：分压 1/3 的电源电压、电流传感器（0.5 A/V）
+                new FigKeyTestSuite.Core.Comm.Rsu.RsuIoPoint("VBAT", 1, "AI45-1", 7, FigKeyTestSuite.Core.Comm.Rsu.RsuIoKind.AiIn, Gain: 3),
+                new FigKeyTestSuite.Core.Comm.Rsu.RsuIoPoint("I_Load", 1, "AI45-1", 8, FigKeyTestSuite.Core.Comm.Rsu.RsuIoKind.AiIn, Gain: 0.5, Unit: "A"),
+                // AO 信号视图的示例：AO CH8 输出、AI CH9 回读（同名信号回环）
+                new FigKeyTestSuite.Core.Comm.Rsu.RsuIoPoint("VSENSE", 1, "AO15-1", 8, FigKeyTestSuite.Core.Comm.Rsu.RsuIoKind.AoOut, AoOn: 2.5, AoOff: 0.5),
+                new FigKeyTestSuite.Core.Comm.Rsu.RsuIoPoint("VSENSE", 1, "AI45-1", 9, FigKeyTestSuite.Core.Comm.Rsu.RsuIoKind.AiIn),
+            ]);
         var chassis = new UtsRsuChassisWindow(shotContext)
         {
             Owner = window,
@@ -460,6 +527,11 @@ public partial class App : Application
             await ShotAsync("09-rsu-chassis-dio.png");
             chassis.SelectDemoCard("AI45-1");
             await ShotAsync("09-rsu-chassis-ai.png");
+            // AI 信号视图在上面，全部通道表在下方
+            chassis.SelectDemoCard("AI45-1", scrollToEnd: true);
+            await ShotAsync("09-rsu-chassis-ai-channels.png");
+            chassis.SelectDemoCard("AO15-1");
+            await ShotAsync("09-rsu-chassis-ao.png");
             chassis.SelectDemoVci();
             await ShotAsync("09-rsu-chassis-canlin.png");
 
@@ -467,6 +539,14 @@ public partial class App : Application
             var matrixConfig = new UtsRsuMatrixConfigWindow(shotContext);
             matrixConfig.ExerciseDemo();
             await SaveDocWindowAsync(chassis, matrixConfig, Path.Combine(directory, "09-rsu-matrix-config.png"));
+
+            // IO 卡配置窗口：负载卡、PWM 卡、CAN / LIN 卡页签
+            foreach (var (tab, file) in new[] { (0, "09-rsu-io-load.png"), (1, "09-rsu-io-dio.png"), (2, "09-rsu-io-pwm.png"), (3, "09-rsu-io-ai.png"), (4, "09-rsu-io-ao.png"), (5, "09-rsu-io-canlin.png") })
+            {
+                var ioConfig = new UtsRsuIoConfigWindow(shotContext);
+                ioConfig.ExerciseDemo(tab);
+                await SaveDocWindowAsync(chassis, ioConfig, Path.Combine(directory, file));
+            }
 
         }
         finally { chassis.Close(); }
@@ -511,6 +591,8 @@ public partial class App : Application
         }
         finally { manual.Close(); }
 
+        await SaveDocMcpWindowAsync(window, vm, Path.Combine(directory, "15-ai-mcp.png"));
+
         // 测试项参数窗口：取测试树里的第一个测试项
         static TestNodeViewModel? FirstItem(IEnumerable<TestNodeViewModel> nodes)
         {
@@ -526,6 +608,82 @@ public partial class App : Application
             vm.InspectItem(item);
             await SaveDocWindowAsync(window, new TestItemParametersWindow { DataContext = vm },
                 Path.Combine(directory, "10-test-item-params.png"));
+        }
+    }
+
+    /// <summary>
+    /// AI 接口窗口截图：用临时设置文件开一个只读接口（默认端口被占用时换空闲端口），
+    /// 按真实客户端的方式调用几次工具填出“最近调用”，截图后关闭接口并恢复原来的宿主。
+    /// </summary>
+    private async Task SaveDocMcpWindowAsync(MainWindow window, MainViewModel vm, string path)
+    {
+        var dir = Path.Combine(Path.GetTempPath(), $"figkey-docshot-mcp-{Environment.ProcessId}");
+        var settingsPath = Path.Combine(dir, FigKeyTestSuite.Core.Mcp.McpSettings.FileName);
+        var port = FigKeyTestSuite.Core.Mcp.McpSettings.DefaultPort;
+        try
+        {
+            using var probe = new System.Net.Sockets.TcpListener(System.Net.IPAddress.Loopback, port);
+            probe.Start();
+        }
+        catch (System.Net.Sockets.SocketException)
+        {
+            using var free = new System.Net.Sockets.TcpListener(System.Net.IPAddress.Loopback, 0);
+            free.Start();
+            port = ((System.Net.IPEndPoint)free.LocalEndpoint).Port;
+        }
+        var settings = new FigKeyTestSuite.Core.Mcp.McpSettings
+        {
+            Enabled = true,
+            Port = port,
+            Token = FigKeyTestSuite.Core.Mcp.McpSettings.NewToken(),
+        };
+        settings.Save(settingsPath);
+        var previous = vm.McpHost;
+        var host = new FigKeyTestSuite.App.Agent.AppMcpHost(vm, Dispatcher, settingsPath);
+        try
+        {
+            await host.StartAsync();
+            vm.McpHost = host;
+            using var http = new System.Net.Http.HttpClient { Timeout = TimeSpan.FromSeconds(30) };
+            string? session = null;
+            var id = 0;
+            async Task RpcAsync(string method, object parameters)
+            {
+                var body = JsonSerializer.Serialize(new { jsonrpc = "2.0", id = ++id, method, @params = parameters });
+                using var request = new System.Net.Http.HttpRequestMessage(System.Net.Http.HttpMethod.Post, settings.EndpointUrl)
+                {
+                    Content = new System.Net.Http.StringContent(body, System.Text.Encoding.UTF8, "application/json"),
+                };
+                request.Headers.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", settings.Token);
+                if (session is not null) request.Headers.Add("Mcp-Session-Id", session);
+                using var response = await http.SendAsync(request);
+                if (response.Headers.TryGetValues("Mcp-Session-Id", out var values)) session = values.First();
+            }
+            await RpcAsync("initialize", new
+            {
+                protocolVersion = FigKeyTestSuite.Core.Mcp.McpServer.LatestProtocolVersion,
+                clientInfo = new { name = "mcp-client", version = "1.0" },
+            });
+            await RpcAsync("tools/call", new { name = "get_status", arguments = new { } });
+            await RpcAsync("tools/call", new { name = "get_logs", arguments = new { level = "ERROR,WARN", limit = 50 } });
+            await RpcAsync("tools/call", new { name = "get_results", arguments = new { only_failed = true } });
+            await RpcAsync("tools/call", new { name = "get_process_info", arguments = new { } });
+            // 只读模式下操作类工具被拒绝，记录里显示为“失败 / 拒绝”
+            await RpcAsync("tools/call", new { name = "start_test", arguments = new { } });
+            await SaveDocWindowAsync(window, new UtsMcpWindow(vm), path);
+
+            // 关闭接口：检查停用后不再监听
+            var off = settings.Clone();
+            off.Enabled = false;
+            await host.ApplyAsync(off, save: false);
+            if (host.IsListening) throw new InvalidOperationException("The AI interface is still listening after it was disabled.");
+        }
+        finally
+        {
+            vm.McpHost = previous;
+            await host.DisposeAsync();
+            try { Directory.Delete(dir, recursive: true); }
+            catch (IOException) { }
         }
     }
 

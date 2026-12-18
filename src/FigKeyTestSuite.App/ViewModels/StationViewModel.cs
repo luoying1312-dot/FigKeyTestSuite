@@ -354,7 +354,7 @@ public partial class StationViewModel : ObservableObject
     [ObservableProperty, NotifyPropertyChangedFor(nameof(ModuleTabStatus), nameof(OverallLabel))] private int _finalFailCount;
     [ObservableProperty, NotifyPropertyChangedFor(nameof(ModuleTabStatus), nameof(OverallLabel))] private int _finalWarnCount;
     [ObservableProperty, NotifyPropertyChangedFor(nameof(ModuleTabStatus))] private bool _hasRunningFailWarning;
-    private bool _roundHasResult, _roundHasPass, _roundHasFail;
+    private bool _roundHasResult, _roundHasPass, _roundHasFail, _roundMissingRequired;
 
     /// <summary>按整轮结果文字计入一次最终结果（PASS / FAIL / ERROR 计入，ABORT 不计，其余记 WARN）。</summary>
     public void CountFinalResult(string? overall)
@@ -376,6 +376,7 @@ public partial class StationViewModel : ObservableObject
         {
             if (_roundHasFail) FinalFailCount++;
             else if (aborted) { }
+            else if (_roundMissingRequired) FinalWarnCount++;
             else if (_roundHasPass) FinalPassCount++;
             else FinalWarnCount++;
         }
@@ -392,7 +393,7 @@ public partial class StationViewModel : ObservableObject
     /// <summary>测试运行中复位该工位状态灯告警（恢复为蓝色），不影响真实 FAIL 计数与最终判定。</summary>
     public void ResetRunningLed() => HasRunningFailWarning = false;
 
-    private void ClearRoundFlags() => _roundHasResult = _roundHasPass = _roundHasFail = false;
+    private void ClearRoundFlags() => _roundHasResult = _roundHasPass = _roundHasFail = _roundMissingRequired = false;
 
     /// <summary>Module 页签 LED 状态（未开始/未启用灰，测试中蓝，测试中出现 FAIL 变黄，结束 PASS 绿，结束 FAIL 红）。</summary>
     public TestStatus ModuleTabStatus => !Enabled ? TestStatus.NotRun
@@ -769,6 +770,7 @@ public partial class StationViewModel : ObservableObject
         if (result.Status != TestStatus.Aborted)
         {
             _roundHasResult = true;
+            if (FigKeyTestSuite.Core.Engine.TestContext.MissingRequiredMeasurement(item, result)) _roundMissingRequired = true;
             if (result.Status == TestStatus.Pass) _roundHasPass = true;
             else if (result.Status is TestStatus.Fail or TestStatus.Error) _roundHasFail = true;
         }

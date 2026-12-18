@@ -31,6 +31,21 @@ public sealed partial class ScriptLabViewExecutor
 
         if (!ctx.Simulated && ctx.Hub.Rsu.Simulated)
             throw new TestSetupException("PWM requires RSU hardware to be enabled in bench configuration (rsu.enabled is false)");
+
+        // RsuIo.ini 里本 Module 配了 PWM 信号（命令第三段可指定信号名，如 200|50|PWM2）时按配置的输出 / 回读通道
+        var signal = parts.Length > 2 && parts[2].Length > 0 ? parts[2] : RsuIoConfig.DefaultPwmSignal;
+        var slot = ResolveStationSlotIndex(ctx) + 1;
+        var configured = ctx.Hub.Rsu.FindIoRoutes(slot, signal);
+        if (configured.Count > 0)
+        {
+            await ExecuteConfiguredPwmAsync(ctx.Hub.Rsu, signal, slot, configured, freq, duty, min, max, violate, result, ctx, ct).ConfigureAwait(false);
+            return;
+        }
+        // 本 Module 已配置过 PWM 信号、却找不到命令指定的信号时报错；完全没配 PWM 时照旧走默认通道（兼容第三段另有含义的旧命令）
+        if (parts.Length > 2 && parts[2].Length > 0 &&
+            ctx.Hub.Rsu.GetIoMapSnapshot().Any(p => p.SlotIndex == slot && p.Kind == RsuIoKind.PwmOut))
+            throw new TestSetupException($"PWM signal '{signal}' is not configured for module {slot} in RsuIo.ini");
+
         byte pwmoPos, pwmiPos;
         if (ctx.Simulated)
         {
@@ -50,6 +65,48 @@ public sealed partial class ScriptLabViewExecutor
         var (dutyMin, dutyMax) = PwmDutyLimits(duty);
         result.Measurements.Add(Measurement.Number("PWM Duty", measured.DutyPercent, "%", dutyMin, dutyMax));
         result.JudgeFromMeasurements($"PWM {freq:0.#}Hz / {duty:0.#}%");
+    }
+
+    /// <summary>
+    /// 按 RsuIo.ini 的 PWM 信号输出并回读：PWMO45 输出通道必配；配了 PWMI45 回读通道时按频率 / 占空比判定，
+    /// 没配回读通道时只输出并记录设定值。板卡没在 5U.ini 里配置时（实机）不发任何帧。
+    /// </summary>
+    private static async Task ExecuteConfiguredPwmAsync(LxiRsuClient rsu, string signal, int slot, IReadOnlyList<RsuIoPoint> points,
+        double freq, double duty, double? min, double? max, bool violate, TestResult result, TestContext ctx, CancellationToken ct)
+    {
+        var output = points.FirstOrDefault(p => p.Kind == RsuIoKind.PwmOut);
+        if (output.Card is null)
+            throw new TestSetupException($"PWM signal '{signal}' for module {slot} has no PWMO45 output channel in RsuIo.ini");
+        if (!rsu.TryResolveIoCard(output, out _, out var outPos))
+            throw new TestSetupException($"PWM output card {output.CardName} position is not configured in RSU configuration (5U.ini)");
+        var input = points.FirstOrDefault(p => p.Kind == RsuIoKind.PwmIn);
+        byte inPos = 0;
+        if (input.Card is not null && !rsu.TryResolveIoCard(input, out _, out inPos))
+            throw new TestSetupException($"PWM readback card {input.CardName} position is not configured in RSU configuration (5U.ini)");
+
+        if (input.Card is null)
+        {
+            if (min.HasValue || max.HasValue)
+            {
+                result.MissingReadback = true;
+                result.Status = TestStatus.Skipped;
+                result.Message = $"PWM {output}: limits require a PWMI45 readback channel. Output was not enabled.";
+                return;
+            }
+            await rsu.SetPwmOutputAsync(outPos, output.Channel, freq, duty, enable: true, ct).ConfigureAwait(false);
+            result.Measurements.Add(Measurement.Text("PWM setpoint", $"{freq:0.#}Hz / {duty:0.#}%", "Output only", null));
+            result.JudgeFromMeasurements($"OUTPUT OK: PWM {output} {freq:0.#}Hz / {duty:0.#}% (not measured)");
+            return;
+        }
+
+        await rsu.SetPwmOutputAsync(outPos, output.Channel, freq, duty, enable: true, ct).ConfigureAwait(false);
+        if (!rsu.Simulated) await Task.Delay(PwmSettleMs(freq), ct).ConfigureAwait(false);
+        var measured = await rsu.ReadPwmInputAsync(inPos, input.Channel, ct).ConfigureAwait(false);
+        var measuredFreq = ctx.Simulated && violate ? freq * 2.0 : measured.FrequencyHz;
+        result.Measurements.Add(Measurement.Number("PWM Frequency", measuredFreq, "Hz", min ?? freq * 0.9, max ?? freq * 1.1));
+        var (dutyMin, dutyMax) = PwmDutyLimits(duty);
+        result.Measurements.Add(Measurement.Number("PWM Duty", measured.DutyPercent, "%", dutyMin, dutyMax));
+        result.JudgeFromMeasurements($"PWM {freq:0.#}Hz / {duty:0.#}% [{output} -> {input}]");
     }
 
     /// <summary>回读占空比允许偏离设定值的百分点数。</summary>
@@ -146,14 +203,30 @@ public sealed partial class ScriptLabViewExecutor
     {
         if (!ctx.Simulated && ctx.Hub.Rsu.Simulated)
             throw new TestSetupException($"{lvType} requires RSU hardware to be enabled in bench configuration (rsu.enabled is false)");
+        var signal = command.Length > 0 ? command : lvType;
+        var slotIndex = ResolveStationSlotIndex(ctx);
+        // RsuIo.ini 的 AI 通道：命令本身的信号，其次本 Module 的 Voltage 信号；都没配置时按原来的 AI45-1「Module 号」通道
+        var aiPoint = ctx.Hub.Rsu.FindAiPoint(slotIndex + 1, signal);
         if (!ctx.Simulated)
-            await ctx.Hub.Rsu.ExecuteNamedSwitchAsync(command.Length > 0 ? command : lvType, ResolveStationSlotIndex(ctx), ct).ConfigureAwait(false);
+        {
+            // 命令信号只配了 AI 通道、没有矩阵 / 负载 / DIO 点位时不切换（否则实机会因找不到切换映射报错）
+            var aiOnly = aiPoint is { } own && own.SignalName.Trim().Equals(signal.Trim(), StringComparison.OrdinalIgnoreCase) &&
+                         !ctx.Hub.Rsu.HasSwitchRoutes(slotIndex + 1, signal);
+            if (!aiOnly)
+                await ctx.Hub.Rsu.ExecuteNamedSwitchAsync(signal, slotIndex, ct).ConfigureAwait(false);
+        }
         double value;
-        if (!ctx.Simulated)
+        string? detail = null;
+        if (!ctx.Simulated && aiPoint is { } ai)
+        {
+            (value, detail) = await ReadConfiguredAiAsync(ctx.Hub.Rsu, ai, ct).ConfigureAwait(false);
+            if (unit.Length == 0) unit = ai.DisplayUnit;
+        }
+        else if (!ctx.Simulated)
         {
             if (!ctx.Hub.Rsu.CardPositions.TryGetValue("AI45-1", out var aiPos))
                 throw new TestSetupException($"{lvType} requires AI45-1 card position in RSU configuration");
-            value = await ctx.Hub.Rsu.ReadAiVoltageAsync(aiPos, (byte)(ResolveStationSlotIndex(ctx) + 1), ct).ConfigureAwait(false);
+            value = await ctx.Hub.Rsu.ReadAiVoltageAsync(aiPos, (byte)(slotIndex + 1), ct).ConfigureAwait(false);
         }
         else
         {
@@ -163,7 +236,74 @@ public sealed partial class ScriptLabViewExecutor
         }
         var label = command.Length > 0 ? command : lvType;
         result.Measurements.Add(Measurement.Number(label, value, unit.Length > 0 ? unit : "V", min, max));
-        result.JudgeFromMeasurements();
+        if (detail is null) result.JudgeFromMeasurements();
+        else result.JudgeFromMeasurements(detail);
+    }
+
+    /// <summary>
+    /// AO 步骤：命令 <c>信号|电压</c> 把本 Module 这个信号的 AO15 通道设为该电压（0–10 V），只写 <c>信号</c> 时输出配置的接通电压。
+    /// 行上写了上下限、且同一信号配了 AI 通道时，输出后从 AI 回读（换算成工程值）并判定；否则只记录输出值。
+    /// 先把全部 AO 点位解析到板卡，缺板卡配置时（实机）一帧都不发。
+    /// </summary>
+    private static async Task ExecuteAoAsync(string command, double? min, double? max, string unit, bool violate, TestResult result, TestContext ctx, CancellationToken ct)
+    {
+        if (!ctx.Simulated && ctx.Hub.Rsu.Simulated)
+            throw new TestSetupException("AO requires RSU hardware to be enabled in bench configuration (rsu.enabled is false)");
+        var parts = command.Split('|', StringSplitOptions.TrimEntries);
+        var signal = parts[0];
+        if (signal.Length == 0) throw new TestSetupException("AO step needs a signal name: SIGNAL|volts");
+        double? requested = null;
+        if (parts.Length > 1 && parts[1].Length > 0)
+        {
+            if (!double.TryParse(parts[1].TrimEnd('V', 'v'), NumberStyles.Float, CultureInfo.InvariantCulture, out var v))
+                throw new TestSetupException($"AO step voltage '{parts[1]}' is not a number");
+            requested = v;
+        }
+        var rsu = ctx.Hub.Rsu;
+        var slot = ResolveStationSlotIndex(ctx) + 1;
+        var routes = rsu.FindIoRoutes(slot, signal);
+        var aoPoints = routes.Where(p => p.Kind == RsuIoKind.AoOut).ToList();
+        if (aoPoints.Count == 0)
+            throw new TestSetupException($"AO signal '{signal}' is not configured for module {slot} in RsuIo.ini");
+        var volts = requested ?? aoPoints[0].AoOn;
+        if (!double.IsFinite(volts) || volts is < 0 or > RsuIoConfig.AoMaxVolts)
+            throw new TestSetupException($"AO voltage {volts} V is out of range (0-{RsuIoConfig.AoMaxVolts} V)");
+
+        var targets = new List<(RsuIoPoint Point, byte Position)>();
+        foreach (var p in aoPoints)
+        {
+            if (!rsu.TryResolveIoCard(p, out _, out var position))
+                throw new TestSetupException($"AO card {p.CardName} position is not configured in RSU configuration (5U.ini)");
+            targets.Add((p, position));
+        }
+        foreach (var (p, position) in targets)
+            await rsu.SetAoVoltageAsync(position, p.Channel, volts, ct).ConfigureAwait(false);
+        var text = volts.ToString("0.###", CultureInfo.InvariantCulture);
+        var where = string.Join(", ", targets.Select(t => $"{t.Point.CardName}:CH{t.Point.Channel}"));
+
+        var readback = routes.FirstOrDefault(p => p.Kind == RsuIoKind.AiIn);
+        if ((min is not null || max is not null) && readback.Card is not null)
+        {
+            if (!rsu.Simulated) await Task.Delay(50, ct).ConfigureAwait(false);    // AO 建立时间
+            var (value, detail) = await ReadConfiguredAiAsync(rsu, readback, ct).ConfigureAwait(false);
+            if (ctx.Simulated && violate) value = (max ?? value) + 1.0;
+            result.Measurements.Add(Measurement.Number(signal, value, unit.Length > 0 ? unit : readback.DisplayUnit, min, max));
+            result.JudgeFromMeasurements($"AO {where} -> {text} V; readback {detail}");
+            return;
+        }
+        result.Measurements.Add(Measurement.Text($"AO {signal}", $"{text} V", null, true));
+        result.JudgeFromMeasurements((min is not null || max is not null)
+            ? $"AO {where} -> {text} V (no AI readback configured for '{signal}', limits not checked)"
+            : $"AO {where} -> {text} V");
+    }
+
+    /// <summary>按 RsuIo.ini 的 AI 点位读一次电压并换算成工程值；板卡没在 5U.ini 里配置时（实机）不发帧，直接报错。</summary>
+    internal static async Task<(double Value, string Detail)> ReadConfiguredAiAsync(LxiRsuClient rsu, RsuIoPoint ai, CancellationToken ct)
+    {
+        if (!rsu.TryResolveIoCard(ai, out _, out var position))
+            throw new TestSetupException($"AI card {ai.CardName} position is not configured in RSU configuration (5U.ini)");
+        var raw = await rsu.ReadAiVoltageAsync(position, ai.Channel, ct).ConfigureAwait(false);
+        return (ai.Scale(raw), $"{ai} raw={raw.ToString("0.####", CultureInfo.InvariantCulture)} V");
     }
 
     private static async Task ExecuteAnalogAudioAsync(string lvType, string command, JsonArray? aiJudges, double? min, double? max, string unit, bool violate, TestResult result, TestContext ctx, CancellationToken ct)

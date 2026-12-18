@@ -468,6 +468,8 @@ public sealed partial class TestEngine
                         Write(item.Id, "ERROR", "Step did not stop after cancellation and still owns its devices. Remaining steps aborted to prevent concurrent device access.");
                 }
 
+                if (mode != RunMode.Selected && !ExcelScriptLoader.IsUnavailable(item) &&
+                    TestContext.MissingRequiredMeasurement(item, result)) run.MissingRequiredSteps++;
                 run.Results.Add(result);
                 done++;
                 Write(item.Id, StatusLevel(result.Status), $"{StatusText(result.Status)}  {result.Message}  ({result.DurationMs:0} ms)");

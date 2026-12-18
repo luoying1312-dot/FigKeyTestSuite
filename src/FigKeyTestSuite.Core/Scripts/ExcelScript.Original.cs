@@ -432,6 +432,7 @@ public static partial class ExcelScriptLoader
         type.Equals("ADO", StringComparison.OrdinalIgnoreCase) ||
         type.Equals("Relay", StringComparison.OrdinalIgnoreCase) ||
         type.Equals("PWM", StringComparison.OrdinalIgnoreCase) ||
+        type.Equals("AO", StringComparison.OrdinalIgnoreCase) ||
         type.Equals("RTC", StringComparison.OrdinalIgnoreCase) ||
         type.Equals("RF_OFF", StringComparison.OrdinalIgnoreCase) ||
         type.Equals("AM", StringComparison.OrdinalIgnoreCase) ||

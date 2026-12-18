@@ -156,6 +156,8 @@ public sealed class RsuBenchConfig
     public string CardMapIniPath { get; set; } = "";
     /// <summary>可选 Configure.ini 矩阵切换点位映射文件路径。</summary>
     public string MatrixIniPath { get; set; } = "";
+    /// <summary>可选 RsuIo.ini 负载卡 / DIO 卡 / PWM 卡信号映射文件路径。</summary>
+    public string IoIniPath { get; set; } = "";
     /// <summary>可选 34922A.ini 采集通道映射文件路径。</summary>
     public string DmmIniPath { get; set; } = "";
 }

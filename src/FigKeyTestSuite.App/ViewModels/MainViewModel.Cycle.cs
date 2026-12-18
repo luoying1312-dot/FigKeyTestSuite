@@ -657,7 +657,7 @@ public partial class MainViewModel
     }
 
     /// <summary>实机启动前：列出电源与继电器接线映射和结束后的输出状态，由操作员确认。</summary>
-    private bool ConfirmHardwareStart(PowerCyclePlan plan, int rounds, IReadOnlyList<StationViewModel> enabled, bool useDmcPower)
+    private bool ConfirmHardwareStart(PowerCyclePlan plan, int rounds, IReadOnlyList<StationViewModel> enabled, bool useDmcPower, bool currentSweep)
     {
         var power = _bench.Power;
         string relaySummary;
@@ -689,6 +689,9 @@ public partial class MainViewModel
             relaySummary,
             EndStateLabel(power.NormalEnd),
             EndStateLabel(power.AbortEnd));
+        if (currentSweep && SelectedProfile is { Currents.Count: > 0 } profile)
+            text += "\n\n" + Loc.F("Cycle.CurrentSweepConfirm",
+                string.Join(" → ", profile.Currents.Select(spec => $"{spec.Voltage:0.###} V").Distinct()));
         return MessageBox.Show(
             text,
             FigKeyTestSuite.App.Localization.Loc.T("Main.Cycle.HardwareConfirmTitle"),
@@ -698,7 +701,7 @@ public partial class MainViewModel
     }
 
     /// <summary>启用了 IO 测试/休眠切换、实机运行、但没有加载电源脚本：开始时也走循环流程，由 IO 切换测试和休眠。</summary>
-    private bool UsesIoWorkSleepWithoutPowerConfig =>
+    internal bool UsesIoWorkSleepWithoutPowerConfig =>
         !HasCycle && !Project.UseSimulation && Project.Uts is { SleepIoEnabled: true } && _script is not null;
 
     /// <summary>IO 切换模式下各阶段的步骤：准备表默认 Initial，休眠表默认 Sleep（循环计划页里指定了就用指定的）。</summary>
@@ -808,6 +811,8 @@ public partial class MainViewModel
         var ct = cancellation.Token;
         var clock = new Stopwatch();
         CycleSummary? summary = null;
+        string? currentLogDirectory = null;
+        var logSimulated = IsSimulationActive;
         IRelayBoard? relays = null;
         var cycleOwnsSupply = false;
         var useDmcPower = false;
@@ -856,7 +861,8 @@ public partial class MainViewModel
                     SelectedTab = 0;
                     return;
                 }
-                if (!ConfirmHardwareStart(plan, rounds, enabled, useDmcPower))
+                if (!ConfirmHardwareStart(plan, rounds, enabled, useDmcPower,
+                    sequences.Steps.Any(s => s.Executable && s.Item.Executor == "instrument.current")))
                 {
                     Info("WARN", "Hardware cycle test was not started: the operator did not confirm the wiring map.");
                     RunInfoText = Loc.T("Cycle.Err.WiringUnconfirmed");
@@ -917,7 +923,11 @@ public partial class MainViewModel
                 _fileLogger.Write(e with { Message = $"[{name}] {e.Message}" });
                 _uiLogBuffer.Enqueue(e, name);
             };
-            runner.LogDirectoryCreated += directory => PostRunUiUpdate(() => CycleLogDirText = directory);
+            runner.LogDirectoryCreated += directory =>
+            {
+                currentLogDirectory = directory;
+                PostRunUiUpdate(() => CycleLogDirText = directory);
+            };
             runner.PhaseChanged += state => PostRunUiUpdate(() => ShowCyclePhase(state));
             runner.ItemStarted += (index, item, stage) => PostRunUiUpdate(() => OnCycleItemStarted(Stations[index], item, stage));
             runner.ItemFinished += (index, item, result, stage) => PostRunUiUpdate(() => OnCycleItemFinished(Stations[index], item, result, stage));
@@ -1060,6 +1070,7 @@ public partial class MainViewModel
                     RunInfoText = Loc.F("Cycle.Run.FinishedSummary", summary.RoundsCompleted,
                                       summary.RoundsPlanned > 0 ? summary.RoundsPlanned.ToString(CultureInfo.InvariantCulture) : Loc.T("Cycle.RoundsUnlimited"),
                                       result, summary.PassSteps, summary.FailSteps) +
+                                  (summary.MissingRequiredSteps > 0 ? Loc.F("Cycle.RequiredSkipped", summary.MissingRequiredSteps) : "") +
                                   (summary.NotExecutedSteps > 0 ? Loc.F("Cycle.Run.MissingSkippedSuffix", summary.NotExecutedSteps) : "") +
                                   (summary.IncompletePhases > 0 ? Loc.F("Cycle.Run.IncompletePassSuffix", summary.IncompletePhases) : "") +
                                   Loc.F("Cycle.Run.ElapsedLogSuffix", FormatElapsed(clock.Elapsed), summary.LogDirectory);
@@ -1070,6 +1081,7 @@ public partial class MainViewModel
                 {
                     RunInfoText += Loc.T("Run.HardwareShutdownIncomplete");
                     OverallText = "ERROR";
+                    await RecordShutdownFailureAsync(summary?.StationRuns);
                     if (summary is not null)
                         summary.Error = (summary.Error.Length > 0 ? summary.Error + " | " : "") + "Hardware shutdown incomplete.";
                 }
@@ -1108,7 +1120,7 @@ public partial class MainViewModel
                 }
                 pdfLogDir = !string.IsNullOrWhiteSpace(summary?.LogDirectory)
                     ? summary.LogDirectory
-                    : CycleLogDirText;
+                    : currentLogDirectory;
                 RefreshHistory();
             }
             finally
@@ -1129,7 +1141,7 @@ public partial class MainViewModel
                 _runCompletion = null;
                 completion.TrySetResult();
                 // 已断电且界面已退出“测试中”：后台生成 PDF 文档日志，不占用下一次测试
-                StartBackgroundPdfExport(pdfLogDir);
+                StartBackgroundPdfExport(pdfLogDir, logSimulated, summary);
             }
         }
     }

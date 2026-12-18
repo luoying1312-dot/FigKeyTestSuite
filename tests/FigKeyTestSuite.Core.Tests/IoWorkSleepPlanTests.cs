@@ -125,6 +125,8 @@ public sealed class IoWorkSleepPlanTests : IDisposable
                 .Select(cols => int.Parse(cols[7], System.Globalization.CultureInfo.InvariantCulture))
                 .ToArray();
         public List<(string Phase, string Id, CycleStage Stage)> Started { get; } = new();
+        public List<(string Phase, string Id)> Finished { get; } = new();
+        public int CompletedCount(string phase, string id) { lock (Phases) return Finished.Count(s => s.Phase == phase && s.Id == id); }
 
         public int Count(string phase, string id) { lock (Phases) return Started.Count(s => s.Phase == phase && s.Id == id); }
         public string[] Ids(string phase) { lock (Phases) return Started.Where(s => s.Phase == phase).Select(s => s.Id).ToArray(); }
@@ -153,6 +155,10 @@ public sealed class IoWorkSleepPlanTests : IDisposable
         runner.ItemStarted += (_, item, stage) =>
         {
             lock (state.Phases) state.Started.Add((state.Phases.Count == 0 ? "" : IoRun.Key(state.Phases[^1]), item.Id, stage));
+        };
+        runner.ItemFinished += (_, item, result, _) =>
+        {
+            lock (state.Phases) state.Finished.Add((IoRun.Key(state.Phases[^1]), item.Id));
         };
         state.Run = Task.Run(async () =>
         {
@@ -231,7 +237,7 @@ public sealed class IoWorkSleepPlanTests : IDisposable
         var signal = new FakeSignal(work: false);
         var run = StartIoRun(signal, workIntervalSec: 30);
         var lead = $"1:1:{IoWorkSleepPlan.SleepStep}";
-        await WaitUntilAsync(() => run.Count(lead, "S3") >= 5, "continuous quiescent current sampling");
+        await WaitUntilAsync(() => run.CompletedCount(lead, "S3") >= 5, "continuous quiescent current sampling");
 
         signal.Work = true;
         var test1 = $"1:2:{IoWorkSleepPlan.WorkStep}";
@@ -239,7 +245,7 @@ public sealed class IoWorkSleepPlanTests : IDisposable
 
         signal.Work = false;
         var sleep1 = $"1:3:{IoWorkSleepPlan.SleepStep}";
-        await WaitUntilAsync(() => run.Count(sleep1, "S3") >= 3, "sampling after the second sleep entry");
+        await WaitUntilAsync(() => run.CompletedCount(sleep1, "S3") >= 3, "sampling after the second sleep entry");
         await run.StopAsync();
         Assert.Equal(1, run.Count(test1, "W1"));
 

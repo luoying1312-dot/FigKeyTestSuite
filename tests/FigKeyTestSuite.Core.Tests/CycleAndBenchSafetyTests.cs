@@ -112,6 +112,94 @@ public sealed class CycleAndBenchSafetyTests : IDisposable
         Params = new JsonObject { ["seconds"] = seconds },
     };
 
+    private sealed class SweepMeter : ICurrentMeter
+    {
+        public int Reads;
+        public Task<double> MeasureCurrentmAAsync(CancellationToken ct = default)
+        {
+            Interlocked.Increment(ref Reads);
+            return Task.FromResult(100.0);
+        }
+    }
+
+    [Theory]
+    [InlineData(true, true, "PASS")]
+    [InlineData(false, true, "PARTIAL")]
+    [InlineData(false, false, "PASS")]
+    public async Task Cycle_current_shares_one_sweep_and_restores_phase_voltage(bool meterAvailable, bool required, string verdict)
+    {
+        var profile = ProfileFactory.CreateDvWorkbook();
+        profile.Currents = [new CurrentSpec { Voltage = 9, MinmA = 1, MaxmA = 100 }];
+        var project = new TestProject { ProductId = profile.Id, TestKind = TestKind.DV, UseSimulation = true };
+        var psu = new RecordingPowerSupply();
+        var meter = new SweepMeter();
+        var bench = new SharedBenchCoordinator(psu, meterAvailable ? meter : null);
+        await using var a = new DeviceHub { Station = new StationConfig { Index = 0 }, SharedBench = bench };
+        await using var b = new DeviceHub { Station = new StationConfig { Index = 3 }, SharedBench = bench };
+        await a.StartSimulationAsync(profile, ownBench: false, unitIndex: 0);
+        await b.StartSimulationAsync(profile, ownBench: false, unitIndex: 3);
+        var plan = new PowerCyclePlan { Groups = { new PowerCycleGroup { Phases = {
+            new PowerCyclePhase { Work = true, RunOnce = true, Voltage = 12, Dwell = TimeSpan.FromSeconds(5), Step = "1" }
+        } } } };
+        var item = new TestItemDefinition { Id = "I", Name = "Current", Executor = "instrument.current",
+            Params = new JsonObject { ["required"] = required, ["restore_voltage"] = 14 } };
+        var seq = new CycleSequences { Steps = [new(CycleStage.Work, MakeWaitItem("W", 0.001)), new(CycleStage.Work, item)] };
+        var runner = new CycleRunner(profile, project, psu, new SimulatedRelayBoard());
+        var summary = await runner.RunAsync(plan, seq, [new(0, "DUT1", a), new(3, "DUT4", b)],
+            new CycleOptions { Rounds = 1, SettleMs = 0, LogRoot = _tempDir, SequencePath = "test.xlsx", CyclePath = "cycle.xlsx" });
+        Assert.Equal(verdict, summary.Overall);
+        Assert.Equal(2, summary.StationRuns.Count);
+        Assert.All(summary.StationRuns, r => Assert.Equal(verdict, r.Overall));
+        Assert.Equal(verdict, summary.StationVerdict(3));
+        Assert.Equal(meterAvailable ? 1 : 0, meter.Reads);
+        Assert.Equal(12.0, psu.Voltage);
+    }
+
+    private sealed class InterruptedSweep : IPowerSupply, ICurrentMeter
+    {
+        public TaskCompletionSource Measuring { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public bool Off { get; private set; }
+        public Task SetVoltageAsync(double volts, CancellationToken ct = default) =>
+            Measuring.Task.IsCompleted && volts == 12 ? Task.FromException(new IOException("restore fault")) : Task.CompletedTask;
+        public Task SetOutputAsync(bool on, CancellationToken ct = default)
+        {
+            Off = !on;
+            return Task.CompletedTask;
+        }
+        public async Task<double> MeasureCurrentmAAsync(CancellationToken ct = default)
+        {
+            Measuring.TrySetResult();
+            await Task.Delay(Timeout.Infinite, ct);
+            return 0;
+        }
+    }
+
+    [Fact]
+    public async Task Cancellation_during_sweep_preserves_failed_voltage_restoration()
+    {
+        var profile = ProfileFactory.CreateDvWorkbook();
+        profile.Currents = [new CurrentSpec { Voltage = 9, MinmA = 0, MaxmA = 200 }];
+        var project = new TestProject { ProductId = profile.Id, TestKind = TestKind.DV, UseSimulation = true };
+        var supply = new InterruptedSweep();
+        var coordinator = new SharedBenchCoordinator(supply, supply);
+        await using var hub = new DeviceHub { Station = new StationConfig { Index = 0 }, SharedBench = coordinator };
+        await hub.StartSimulationAsync(profile, ownBench: false, unitIndex: 0);
+        var item = new TestItemDefinition { Id = "I", Name = "current", Executor = "instrument.current" };
+        var runner = new CycleRunner(profile, project, supply, new SimulatedRelayBoard());
+        var plan = PowerCycleLoader.Load(CreateCycleWorkbook("restore.xlsx", dwellMinutes: 1));
+        using var cancel = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var task = runner.RunAsync(plan, new CycleSequences { Steps = [new(CycleStage.Work, item)] },
+            [new(0, "DUT1", hub)], new CycleOptions { SettleMs = 0, LogRoot = _tempDir, SequencePath = "seq.xlsx",
+                AbortEnd = new OutputEndState { PowerOutput = "Off", Relays = "Off" } }, cancel.Token);
+        await supply.Measuring.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        cancel.Cancel();
+        var result = await task.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.True(result.Aborted);
+        Assert.Equal("ERROR", result.Overall);
+        Assert.Contains("restore fault", result.Error);
+        Assert.True(supply.Off);
+    }
+
     [Fact]
     public async Task Inline_initial_runs_once_per_station_across_work_passes_and_rounds()
     {
