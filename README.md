@@ -1,8 +1,5 @@
 # FigKey Test Suite — 上位机（C# / WPF）
 
-依据硬件测试工具平台软件开发需求规格书 V1.0 开发的 Windows 上位机，覆盖 **EE TEST / 性能测试 / DV-PV** 三类场景，
-支持 **Product A** 与 **Product B** 两款产品通过配置文件切换。
-
 ## 目录结构
 
 | 路径 | 说明 |
