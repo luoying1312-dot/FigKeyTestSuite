@@ -1,4 +1,4 @@
-﻿/*----------------------------------------------------------------------------
+/*----------------------------------------------------------------------------
 * 网络交换机(Network Switch) API 接口
 *
 * 提供高性能的网络交换机通信接口，支持命令传输、结果接收、连接管理和网络配置。
@@ -31,8 +31,8 @@
 * 本软件按许可协议提供。使用本软件即表示接受许可条款。
 *
 * 作者: leiwei
-* 版本: v3.4.1
-* 日期: 2026-09-10
+* 版本: v4.0.3
+* 日期: 2026-12-10
 *----------------------------------------------------------------------------*/
 
 // nwswitch.h
@@ -66,9 +66,16 @@ typedef enum {
     NWSWITCH_ERROR_DEVICE_BUSY = -9,            // 设备忙碌
     NWSWITCH_ERROR_TOO_MANY_INSTANCES = -10,    // 实例数量超过上限
     NWSWITCH_ERROR_FILE_OPERATION = -11,        // 文件下载或删除失败
+    NWSWITCH_ERROR_BUFFER_TOO_SMALL = -12,      // 长度回填所需容量，不消费结果
+    NWSWITCH_ERROR_CANCELLED = -13,             // 当前命令被显式停止
+    NWSWITCH_ERROR_OPERATION_NOT_ALLOWED = -14, // 同一连接不可混用新旧执行接口
+    NWSWITCH_ERROR_OUTPUT_LIMIT = -15,          // 输出超过8MiB，不得当作完整结果
     NWSWITCH_ERROR_CONFIG_INVALID = -101,         // 配置无效（文件格式错误）
     NWSWITCH_ERROR_READ_EMPTY = -200            // 读取为空，一般不代表错误
 } NWSWITCH_RETURN_STATUS;
+
+/** @brief NWSwitchReadCommand 通过 exitCode 指示命令仍在运行。函数本身返回 API 状态码。 */
+#define NWSWITCH_EXIT_RUNNING (-2147483647 - 1)
 
 /**
  * @brief 打开日志，用于调试和故障诊断。
@@ -91,10 +98,45 @@ NWSWITCH_API int NWSwitchCloseLog();
 
 /**
  * @brief 连接到交换机
- * @param ipAddress 交换机IP地址，格式为"IP/DUT索引"，例如"192.168.1.120/1"
+ * @param commands 连接字符串，例如"192.168.1.120/1 --bindLocalIP 192.168.1.50"。
+ * DUT索引从1起，省略为1。--bindLocalIP可选，省略由系统选源地址；显式绑定失败不会回退。
+ * 绑定沿用于内部命令连接、重连及文件下载；更换本机地址须Close后重新Connect。
+ * 不修改主机或交换机路由。SetConfig仅用于已连接实例的执行策略，不能设置本机地址。
  * @return 成功返回大于0的实例ID，失败返回NWSWITCH_RETURN_STATUS
  */
-NWSWITCH_API int NWSwitchConnect(const char* ipAddress);
+NWSWITCH_API int NWSwitchConnect(const char* commands);
+
+/**
+ * @brief 按实例配置命令执行。严格校验全部参数后原子更新，错误不改变当前配置。
+ * --execMode 0：默认，独立shell；--execMode 1：同一持久bash中执行，延续cd/变量/函数。
+ * 两种模式均在所选DUT的网络namespace中执行，不改变整机路由。
+ * --resetContext 1：关闭执行通道，下次执行重新创建，清除上下文；0不重置。
+ * 正在执行或有未读取的最终结果时返回DEVICE_BUSY。切换模式会重置上下文。
+ * 此配置与ConfigureNetwork/ConfigureSystem的整设备/进程设置无关。
+ */
+NWSWITCH_API int NWSwitchSetConfig(int instance, const char* options);
+
+/**
+ * @brief 同步执行原始shell命令，返回完整UTF-8输出及独立进程退出码。
+ * 六口设备的独立 iperf3 客户端及服务端命令使用打流设置，显式绑核和窗口优先。
+ * 同步与异步接口都保留管道、重定向及其他复合 shell 命令的原文。
+ * API成功返回0，仍须检查exitCode是否为0。timeoutMs为1～INT_MAX毫秒；超时停止本任务。
+ * outputSize输入容量、输出实际/所需字节数，均包含结尾零。缓冲区不足返回BUFFER_TOO_SMALL，
+ * 命令已经执行，不可重新执行原命令取结果。
+ * 每实例最多一个执行中或待领取结果；不同实例独立，输出上限8MiB。
+ */
+NWSWITCH_API int NWSwitchExecuteCommandSync(int instance, const char* command, char* output,
+    unsigned int* outputSize, int* exitCode, unsigned int timeoutMs);
+/** @brief 异步启动后立即返回；成功只表示接受命令，最终状态由ReadCommand获取。 */
+NWSWITCH_API int NWSwitchExecuteCommandAsync(int instance, const char* command);
+/**
+ * @brief 读取异步命令新增输出；命令结束时同时返回退出码。
+ * 命令运行期间 *exitCode 为 NWSWITCH_EXIT_RUNNING；结束时为实际退出码。
+ * timeoutMs=0立即尝试，暂无输出返回READ_EMPTY；正超时返回TIMEOUT，仍可继续读取。
+ * BUFFER_TOO_SMALL不消费当前输出。读取完成后该命令结果被消费，Python等上层可自行缓存已读输出。
+ */
+NWSWITCH_API int NWSwitchReadCommand(int instance, char* output, unsigned int* outputSize,
+    int* exitCode, unsigned int timeoutMs);
 
 /**
  * @brief 检查交换机是否已连接
@@ -105,6 +147,8 @@ NWSWITCH_API int NWSwitchIsConnected(int instance);
 
 /**
  * @brief 向交换机发送命令
+ * @deprecated 后续版本将弃用；新程序使用ExecuteCommandSync或ExecuteCommandAsync/ReadCommand。
+ * 同一连接不能混用新旧执行接口；切换接口前请Close后重新Connect。
  * @param instance 实例ID，由NWSwitchConnect返回
  * @param cmdStr 要执行的命令
  * @return 成功返回NWSWITCH_SUCCESS，失败返回NWSWITCH_RETURN_STATUS
@@ -113,6 +157,7 @@ NWSWITCH_API int NWSwitchSendCmd(int instance, const char* cmdStr);
 
 /**
  * @brief 接收交换机命令执行结果
+ * @deprecated 后续版本将弃用；新程序使用ReadCommand。
  * @param instance 实例ID，由NWSwitchConnect返回
  * @param recvBuffer 接收缓冲区，用于存储命令执行结果
  * @param bufferSize 缓冲区大小
@@ -199,7 +244,7 @@ NWSWITCH_API int NWSwitchSetupAutostart(const char* ipAddress);
  * @brief 配置交换机相关的本机系统参数
  *
  * command 使用常见 Linux 长选项格式，可组合多个“--选项 值”。当前支持：
- * - --iperf3cpu 1：发送 iperf3 命令时自动绑定 DUT 对应 CPU 核心（默认）
+ * - --iperf3cpu 1：发送 iperf3 命令时自动绑定 DUT 对应 CPU 核心
  * - --iperf3cpu 0：发送 iperf3 命令时不绑定 CPU 核心
  *
  * @param ipAddress 目标交换机 IP 地址，为后续按设备扩展预留

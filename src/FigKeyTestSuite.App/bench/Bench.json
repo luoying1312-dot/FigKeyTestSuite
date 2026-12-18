@@ -1,0 +1,382 @@
+{
+    "note":  "Kuyi CCU DV 14V local verification. This configuration retains the captured LabVIEW routes.",
+    "figKeyResourcesPath":  "",
+    "figKeySwitchTopologyPath":  "",
+    "legacyCcuHardwarePath":  "CCU.LabVIEW.HardwareConfiguration.json",
+    "enableLabViewSteps":  true,
+    "canBitrate":  500000,
+    "canDataBitrate":  2000000,
+    "udsNodes":  {
+                     "2":  {
+                               "confirmed":  false,
+                               "description":  "UDS2 = 8775 (IDC) DoCAN (unconfirmed: fill real RequestId/ResponseId and set confirmed=true)",
+                               "canChannel":  2,
+                               "requestId":  "0x00",
+                               "responseId":  "0x00",
+                               "functionalId":  "0x00",
+                               "txDataLength":  64,
+                               "padding":  "0x55",
+                               "stMinMs":  0,
+                               "p2ClientMs":  60,
+                               "p2StarClientMs":  5000,
+                               "nBsMs":  150,
+                               "nCrMs":  150
+                           },
+                     "3":  {
+                               "confirmed":  false,
+                               "description":  "UDS3 = 8650 (ADAS) DoCAN (unconfirmed: fill real RequestId/ResponseId and set confirmed=true)",
+                               "canChannel":  3,
+                               "requestId":  "0x00",
+                               "responseId":  "0x00",
+                               "functionalId":  "0x00",
+                               "txDataLength":  64,
+                               "padding":  "0x55",
+                               "stMinMs":  0,
+                               "p2ClientMs":  60,
+                               "p2StarClientMs":  5000,
+                               "nBsMs":  150,
+                               "nCrMs":  150
+                           },
+                     "4":  {
+                               "confirmed":  false,
+                               "description":  "UDS4 = ADAS2 / BMC DoCAN (unconfirmed: fill real RequestId/ResponseId and set confirmed=true)",
+                               "canChannel":  4,
+                               "requestId":  "0x00",
+                               "responseId":  "0x00",
+                               "functionalId":  "0x00",
+                               "txDataLength":  64,
+                               "padding":  "0x55",
+                               "stMinMs":  0,
+                               "p2ClientMs":  60,
+                               "p2StarClientMs":  5000,
+                               "nBsMs":  150,
+                               "nCrMs":  150
+                           }
+                 },
+    "dbc":  {
+                "path":  "",
+                "canChannel":  1,
+                "timeoutMs":  1000
+            },
+    "power":  {
+                  "confirmed":  false,
+                  "relayAddress":  "",
+                  "lines":  {
+                                "ACC":  {
+                                            "onCommand":  "",
+                                            "offCommand":  ""
+                                        },
+                                "IG1":  {
+                                            "onCommand":  "",
+                                            "offCommand":  ""
+                                        },
+                                "VBAT1":  {
+                                              "onCommand":  "",
+                                              "offCommand":  ""
+                                          },
+                                "VBAT2":  {
+                                              "onCommand":  "",
+                                              "offCommand":  ""
+                                          },
+                                "VBAT3":  {
+                                              "onCommand":  "",
+                                              "offCommand":  ""
+                                          },
+                                "VBAT4":  {
+                                              "onCommand":  "",
+                                              "offCommand":  ""
+                                          }
+                            },
+                  "settleMs":  500,
+                  "normalEnd":  {
+                                    "powerOutput":  "Off",
+                                    "relays":  "Off"
+                                },
+                  "abortEnd":  {
+                                   "powerOutput":  "Off",
+                                   "relays":  "Off"
+                               }
+              },
+    "rsu":  {
+                "enabled":  false,
+                "subnetPrefix":  "192.168.201",
+                "port":  8080,
+                "timeoutMs":  500,
+                "cardMapIniPath":  "",
+                "matrixIniPath":  "",
+                "ioIniPath":  "",
+                "dmmIniPath":  ""
+            },
+    "stations":  [
+                     {
+                         "figKeyResourcesPath":  "",
+                         "figKeyResourceBindings":  {
+
+                                                    },
+                         "dut":  "DUT1",
+                         "canChannels":  [
+
+                                         ],
+                         "legacyLinChannels":  {
+
+                                               },
+                         "legacyLvdsCards":  [
+
+                                             ],
+                         "powerInstrumentAlias":  "",
+                         "powerChannel":  "",
+                         "dmmInstrumentAlias":  "",
+                         "dmmChannelSpec":  "",
+                         "collectorChannel":  0,
+                         "rsuSlot":  0,
+                         "linChannel":  "",
+                         "switchPortAddress":  "",
+                         "daqDeviceChannel":  "",
+                         "lvdsChannel":  "",
+                         "rfPort":  "",
+                         "dmcManual":  {
+                                           "port":  "COM20",
+                                           "moduleId":  1,
+                                           "kl30Channel":  1,
+                                           "ignitionChannel":  17,
+                                           "powerAddress":  "VISA:Power",
+                                           "maxManualCurrentAmps":  200
+                                       },
+                         "legacyCameraTimingCards":  {
+                                                         "4":  {
+                                                                   "localIp":  "192.168.245.99",
+                                                                   "serverIp":  "192.168.245.15"
+                                                               },
+                                                         "5":  {
+                                                                   "localIp":  "192.168.245.99",
+                                                                   "serverIp":  "192.168.245.16"
+                                                               }
+                                                     }
+                     },
+                     {
+                         "figKeyResourcesPath":  "",
+                         "figKeyResourceBindings":  {
+
+                                                    },
+                         "dut":  "DUT2",
+                         "canChannels":  [
+
+                                         ],
+                         "legacyLinChannels":  {
+
+                                               },
+                         "legacyLvdsCards":  [
+
+                                             ],
+                         "powerInstrumentAlias":  "",
+                         "powerChannel":  "",
+                         "dmmInstrumentAlias":  "",
+                         "dmmChannelSpec":  "",
+                         "collectorChannel":  0,
+                         "rsuSlot":  0,
+                         "linChannel":  "",
+                         "switchPortAddress":  "",
+                         "daqDeviceChannel":  "",
+                         "lvdsChannel":  "",
+                         "rfPort":  "",
+                         "dmcManual":  {
+                                           "port":  "COM20",
+                                           "moduleId":  1,
+                                           "kl30Channel":  25,
+                                           "ignitionChannel":  41,
+                                           "powerAddress":  "VISA:Power",
+                                           "maxManualCurrentAmps":  200
+                                       },
+                         "legacyCameraTimingCards":  {
+                                                         "4":  {
+                                                                   "localIp":  "192.168.245.99",
+                                                                   "serverIp":  "192.168.245.25"
+                                                               },
+                                                         "5":  {
+                                                                   "localIp":  "192.168.245.99",
+                                                                   "serverIp":  "192.168.245.26"
+                                                               }
+                                                     }
+                     },
+                     {
+                         "figKeyResourcesPath":  "",
+                         "figKeyResourceBindings":  {
+
+                                                    },
+                         "dut":  "DUT3",
+                         "canChannels":  [
+
+                                         ],
+                         "legacyLinChannels":  {
+
+                                               },
+                         "legacyLvdsCards":  [
+
+                                             ],
+                         "powerInstrumentAlias":  "",
+                         "powerChannel":  "",
+                         "dmmInstrumentAlias":  "",
+                         "dmmChannelSpec":  "",
+                         "collectorChannel":  0,
+                         "rsuSlot":  0,
+                         "linChannel":  "",
+                         "switchPortAddress":  "",
+                         "daqDeviceChannel":  "",
+                         "lvdsChannel":  "",
+                         "rfPort":  "",
+                         "dmcManual":  {
+                                           "port":  "COM20",
+                                           "moduleId":  2,
+                                           "kl30Channel":  1,
+                                           "ignitionChannel":  17,
+                                           "powerAddress":  "VISA:Power",
+                                           "maxManualCurrentAmps":  200
+                                       },
+                         "legacyCameraTimingCards":  {
+                                                         "4":  {
+                                                                   "localIp":  "192.168.245.99",
+                                                                   "serverIp":  "192.168.245.35"
+                                                               },
+                                                         "5":  {
+                                                                   "localIp":  "192.168.245.99",
+                                                                   "serverIp":  "192.168.245.36"
+                                                               }
+                                                     }
+                     },
+                     {
+                         "figKeyResourcesPath":  "",
+                         "figKeyResourceBindings":  {
+
+                                                    },
+                         "dut":  "DUT4",
+                         "canChannels":  [
+
+                                         ],
+                         "legacyLinChannels":  {
+
+                                               },
+                         "legacyLvdsCards":  [
+
+                                             ],
+                         "powerInstrumentAlias":  "",
+                         "powerChannel":  "",
+                         "dmmInstrumentAlias":  "",
+                         "dmmChannelSpec":  "",
+                         "collectorChannel":  0,
+                         "rsuSlot":  0,
+                         "linChannel":  "",
+                         "switchPortAddress":  "",
+                         "daqDeviceChannel":  "",
+                         "lvdsChannel":  "",
+                         "rfPort":  "",
+                         "dmcManual":  {
+                                           "port":  "COM20",
+                                           "moduleId":  2,
+                                           "kl30Channel":  25,
+                                           "ignitionChannel":  41,
+                                           "powerAddress":  "VISA:Power",
+                                           "maxManualCurrentAmps":  200
+                                       },
+                         "legacyCameraTimingCards":  {
+                                                         "4":  {
+                                                                   "localIp":  "192.168.245.99",
+                                                                   "serverIp":  "192.168.245.45"
+                                                               },
+                                                         "5":  {
+                                                                   "localIp":  "192.168.245.99",
+                                                                   "serverIp":  "192.168.245.46"
+                                                               }
+                                                     }
+                     },
+                     {
+                         "figKeyResourcesPath":  "",
+                         "figKeyResourceBindings":  {
+
+                                                    },
+                         "dut":  "DUT5",
+                         "canChannels":  [
+
+                                         ],
+                         "legacyLinChannels":  {
+
+                                               },
+                         "legacyLvdsCards":  [
+
+                                             ],
+                         "powerInstrumentAlias":  "",
+                         "powerChannel":  "",
+                         "dmmInstrumentAlias":  "",
+                         "dmmChannelSpec":  "",
+                         "collectorChannel":  0,
+                         "rsuSlot":  0,
+                         "linChannel":  "",
+                         "switchPortAddress":  "",
+                         "daqDeviceChannel":  "",
+                         "lvdsChannel":  "",
+                         "rfPort":  "",
+                         "dmcManual":  {
+                                           "port":  "COM20",
+                                           "moduleId":  3,
+                                           "kl30Channel":  1,
+                                           "ignitionChannel":  17,
+                                           "powerAddress":  "VISA:Power",
+                                           "maxManualCurrentAmps":  200
+                                       },
+                         "legacyCameraTimingCards":  {
+                                                         "4":  {
+                                                                   "localIp":  "192.168.245.99",
+                                                                   "serverIp":  "192.168.245.55"
+                                                               },
+                                                         "5":  {
+                                                                   "localIp":  "192.168.245.99",
+                                                                   "serverIp":  "192.168.245.56"
+                                                               }
+                                                     }
+                     },
+                     {
+                         "figKeyResourcesPath":  "",
+                         "figKeyResourceBindings":  {
+
+                                                    },
+                         "dut":  "DUT6",
+                         "canChannels":  [
+
+                                         ],
+                         "legacyLinChannels":  {
+
+                                               },
+                         "legacyLvdsCards":  [
+
+                                             ],
+                         "powerInstrumentAlias":  "",
+                         "powerChannel":  "",
+                         "dmmInstrumentAlias":  "",
+                         "dmmChannelSpec":  "",
+                         "collectorChannel":  0,
+                         "rsuSlot":  0,
+                         "linChannel":  "",
+                         "switchPortAddress":  "",
+                         "daqDeviceChannel":  "",
+                         "lvdsChannel":  "",
+                         "rfPort":  "",
+                         "dmcManual":  {
+                                           "port":  "COM20",
+                                           "moduleId":  3,
+                                           "kl30Channel":  25,
+                                           "ignitionChannel":  41,
+                                           "powerAddress":  "VISA:Power",
+                                           "maxManualCurrentAmps":  200
+                                       },
+                         "legacyCameraTimingCards":  {
+                                                         "4":  {
+                                                                   "localIp":  "192.168.245.99",
+                                                                   "serverIp":  "192.168.245.65"
+                                                               },
+                                                         "5":  {
+                                                                   "localIp":  "192.168.245.99",
+                                                                   "serverIp":  "192.168.245.66"
+                                                               }
+                                                     }
+                     }
+                 ]
+}

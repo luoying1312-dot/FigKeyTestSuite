@@ -1,18 +1,15 @@
-# M57 硬件测试工具平台 — 上位机（C# / WPF）
-
-依据《M57硬件测试工具平台软件开发需求规格书》V1.0 开发的 Windows 上位机，覆盖 **EE TEST / 性能测试 / DV-PV** 三类场景，
-支持 **M57H 5V** 与 **8M Core** 两款产品通过配置文件切换。
+# FigKey Test Suite — 上位机（C# / WPF）
 
 ## 目录结构
 
 | 路径 | 说明 |
 | --- | --- |
-| `src/M57.Core` | 核心类库：通信层、执行引擎、数据层、报告、内置仿真器 |
-| `src/M57.App` | WPF 桌面程序（MVVM） |
-| `tests/M57.Core.Tests` | xUnit 单元测试 + 基于仿真器的端到端测试 |
+| `src/FigKeyTestSuite.Core` | 核心类库：通信层、执行引擎、数据层、报告、内置仿真器 |
+| `src/FigKeyTestSuite.App` | WPF 桌面程序（MVVM） |
+| `tests/FigKeyTestSuite.Core.Tests` | xUnit 单元测试 + 基于仿真器的端到端测试 |
 | `samples/` | 仿真模式下生成的示例报告（PDF / Excel） |
 
-`M57.Core` 的分层与规格书 2.3 节对应：
+`FigKeyTestSuite.Core` 的分层与规格书 2.3 节对应：
 
 - **通信层** `Comm/`：`DoIp`（ISO 13400-2 路由激活 + 诊断报文）、`Uds`（ISO 14229 客户端、27 服务种子密钥算法）、
   `Can`（PCAN-USB FD 适配、ISO 15765-2 传输层、虚拟总线）、`Agent`（TCP JSON 客户端）、`Instruments`（SCPI 电源 / 电流表）
@@ -25,15 +22,15 @@
 需要 .NET 10 SDK（Windows）。
 
 ```pwsh
-dotnet build M57TestPlatform.sln
+dotnet build FigKeyTestSuite.sln
 ```
 
 ```pwsh
-dotnet run --project src/M57.App
+dotnet run --project src/FigKeyTestSuite.App
 ```
 
 ```pwsh
-dotnet test tests/M57.Core.Tests --filter 'Category!=Hardware'
+dotnet test tests/FigKeyTestSuite.Core.Tests --filter 'Category!=Hardware'
 ```
 
 ### 本机 DV 仿真耐久验证
@@ -41,22 +38,23 @@ dotnet test tests/M57.Core.Tests --filter 'Category!=Hardware'
 先构建应用，再用 PowerShell 7 启动六工位耐久验证。默认运行 720 分钟，达到时长后完成当前整轮并正常退出。
 
 ```pwsh
-./tools/Measure-DvSoak.ps1 -Executable './src/M57.App/bin/Debug/net10.0-windows/FigKey Test Suite.exe'
+./tools/Measure-DvSoak.ps1 -Executable './src/FigKeyTestSuite.App/bin/Debug/net10.0-windows/FigKey Test Suite.exe'
 ```
 
 监控脚本为每次运行创建独立目录，保存输入与可执行文件的 SHA‑256、资源采样、应用最终结果、各工位实际计数及原始日志。失败时保留同样的材料，可用 `-OutputRoot` 指定有足够空间的磁盘。达到轮数上限但未达到目标时长、存在业务失败或跳过导致的 `PARTIAL`、关窗或日志刷盘无法确认，都返回验证失败。
 
 时间倍率缩短仿真中的驻留、等待和间隔。耐久报告中的实际进程运行时长以采样和应用时间戳为准。
 
-首次启动会在程序目录下生成 `profiles/8M_CORE.profile.json` 与 `profiles/M57H_5V.profile.json`。
-测试结果库与日志位于 `%LocalAppData%\M57TestPlatform`，报告默认保存到 `文档\M57TestPlatform\Reports`。
+首次启动会在程序目录下生成 `profiles/ProductA.profile.json`、`profiles/ProductB.profile.json` 与 `profiles/DvWorkbook.profile.json`（旧版本的 `8M_CORE` / `M57H_5V` / `L243` 文件会自动改名沿用）。
+测试结果库与日志位于 `%LocalAppData%\FigKeyTestSuite`，报告默认保存到 `文档\FigKeyTestSuite\Reports`。从旧版本升级时，原来的 `M57TestPlatform` 目录会在首次启动时自动改名沿用。
 
 ## 使用说明
 
 测试序列、产品、测试类型都由**表格脚本**（`.xlsx`）决定，界面上没有产品 / 测试类型下拉。
 
 1. **加载脚本**：点击工具栏“加载脚本”选择脚本表格。脚本名、产品和测试类型显示在按钮右侧，左侧测试树按脚本的分组和行的顺序列出全部步骤。
-   - 程序目录的 `scripts` 文件夹里为每款产品生成 EE／EMC 的 `_v3.xlsx` 和 DV 的 `_v4.xlsx` 默认脚本（带 CAN 报文示例）。可从「脚本目录」打开。已有脚本保留，旧版本的脚本照常可以加载。
+   - 程序目录的 `scripts` 文件夹只自带一个示例脚本 `Demo.xlsx`。各产品 EE／EMC／DV 模板脚本不再写入程序目录，只在 `--demo dv|ee|emc` 需要时生成到本机数据目录的 `DefaultScripts`。
+   - 未指定工程启动时，自动打开随包附带的 `projects\酷翼CCU\酷翼CCU.fk`。台架序列（rev4 FCT 14V、FCT 9V／16V、LOOP 14V）与它放在同一文件夹，工程按相对路径引用。台架配置（161 台架包）随包放在 `profiles`。
    - 点“编辑脚本”可以直接在程序里改当前脚本并单步发送报文，见下文“脚本编辑与单步调试”。
    - 在 Excel 里改完并保存后，点“重新加载”即可生效（Excel 不用关）。
    - 程序启动和新建工程时默认加载第一款产品的 **EMC** 脚本，默认显示“测试结果”页签。
@@ -79,7 +77,7 @@ dotnet test tests/M57.Core.Tests --filter 'Category!=Hardware'
 
 | 工作表 | 列 | 作用 |
 | --- | --- | --- |
-| `Config` | Key / Value | `Product` 填产品 id（如 `8M_CORE`），`TestKind` 填 `EE`、`EMC` 或 `DV` |
+| `Config` | Key / Value | `Product` 填产品 id（如 `ProductA`；旧脚本里的 `8M_CORE` / `M57H_5V` 仍可识别），`TestKind` 填 `EE`、`EMC` 或 `DV` |
 | `TestGroup` | Part Group / Sequence / TEST? | 分组清单。`TEST?` 打 √ 的分组才加载；`Sequence` 是数字时按数字排序，否则按表格顺序 |
 | 各分组表 | Function / Type / Command / Limit(Min.) / Limit(Max.) / Unit / TEST? / Parameter / ID | 一行一步，从上到下执行。行里的 `TEST?` 决定默认是否勾选 |
 | `UDS-Diag` | UDS Message / Command / Respond | 指令字典：名字 → 十六进制请求；`Respond` 不为空时响应必须以它开头 |
@@ -110,7 +108,7 @@ CAN 报文步骤的约定：
 - **周期报文在执行结束时自动停止**，CAN 通道随之关闭。
 - **DV 六工位并行不支持 CAN 报文步骤**（实机）：CAN 卡通道是各工位共用的。
 - **仿真模式**下没有被测件，CAN 响应按 `Respond` 模板回显（`XX` 填 00），用来走通流程、检查判定表的写法；数值判定因此可能 FAIL。
-- 样板里的 `CANDBC`、`Voltage`、`Current_N`、`ADO`、`Eth1`、`LvdsSave`、`LIN2` 等类型对应那套设备的专用硬件，带 `Config` 表的 M57 脚本里不支持，加载时会逐条指出。直接加载原有台架工作簿（没有 `Config` 表）时的处理方式见下文“L243 DV 循环测试”。
+- 样板里的 `CANDBC`、`Voltage`、`Current_N`、`ADO`、`Eth1`、`LvdsSave`、`LIN2` 等类型对应那套设备的专用硬件，带 `Config` 表的脚本里不支持，加载时会逐条指出。直接加载原有台架工作簿（没有 `Config` 表）时的处理方式见下文“DV 原始工作簿循环测试”。
 
 ### 脚本编辑与单步调试
 
@@ -153,7 +151,7 @@ CAN 报文步骤的约定：
 命令行演示 / 冒烟验证（仿真模式下加载脚本、点一次“启动”并截图）：
 
 ```pwsh
-& "./src/M57.App/bin/Debug/net10.0-windows/FigKey Test Suite.exe" --demo dv --shot shot.png --exit
+& "./src/FigKeyTestSuite.App/bin/Debug/net10.0-windows/FigKey Test Suite.exe" --demo dv --shot shot.png --exit
 ```
 
 `--demo` 取 `dv`、`ee`、`emc` 时加载当前产品对应的默认脚本；加 `--script 脚本.xlsx` 则加载指定脚本。
@@ -161,16 +159,16 @@ CAN 报文步骤的约定：
 六工位另有三个参数：`--station N` 选中第 N 个工位，`--disable 2,5` 禁用指定工位，`--inject voltage|temp|dtc|boot|fault` 向选中的工位注入故障。例如：
 
 ```pwsh
-& "./src/M57.App/bin/Debug/net10.0-windows/FigKey Test Suite.exe" --demo dv --disable 2,5 --station 3 --inject voltage --tab 5 --shot shot.png --exit
+& "./src/FigKeyTestSuite.App/bin/Debug/net10.0-windows/FigKey Test Suite.exe" --demo dv --disable 2,5 --station 3 --inject voltage --tab 5 --shot shot.png --exit
 ```
 
-## L243 DV 循环测试
+## DV 原始工作簿循环测试
 
-在现有程序里适配 L243 DV 流程：序列直接读原有台架工作簿，电源循环读循环表，日志按 FigKey TestLog 的格式存放。三份输入都只读，程序不改动它们。
+在现有程序里适配 DV 原始工作簿流程：序列直接读原有台架工作簿，电源循环读循环表，日志按 FigKey TestLog 的格式存放。三份输入都只读，程序不改动它们。
 
 ### 操作步骤
 
-1. **加载脚本**：用“加载脚本”直接选原有工作簿（如 `L243-DV_SequenceV1.2 … .xlsx`）。没有 `Config` 表、带 `TestGroup` 和 `CAN-Diag` 的表格按原有台架工作簿处理，产品为 `L243 DV`，测试类型为六工位。
+1. **加载脚本**：用“加载脚本”直接选原有工作簿（如 `DV_SequenceV1.2 … .xlsx`）。没有 `Config` 表、带 `TestGroup` 和 `CAN-Diag` 的表格按原有台架工作簿处理，产品为 `DV`（ID `DvWorkbook`），测试类型为六工位。
    - 按 `TestGroup` 的勾选和顺序加载，测试树里每个分组一个节点，每一步保留原名称、类型、命令、上下限、单位和来源（工作表、行号）。测试项 ID 形如 `S32G-R004`（工作表 + 行号）。
    - 以 `#` 开头的行不算步骤。
 2. **加载循环脚本**：用“加载循环脚本”选循环表（如 `5P-8397.xlsx`）。表内的轮数（`Cycle No.`）会填进“测试轮数”，可以改；实际轮数及来源写进运行计划。
@@ -205,7 +203,7 @@ CAN 报文步骤的约定：
 
 **取数规则**：原有工作簿的判定表从 0 开始数字节（`Read_RTC` 的 `Byte;4,1` 期望 `01`，对应响应 `71 03 03 32 01`），读入时自动换算；本程序自己的脚本格式仍从 1 开始数。指令名前的 `F@` 按大端浮点数解析（这一条是推断，需要和原台架核对）。
 
-### 台架配置 `profiles/L243.bench.json`
+### 台架配置 `profiles/Bench.json`（旧版本的 `L243.bench.json` 首次加载时自动改名沿用）
 
 工作簿和循环表里没有、只能从台架得到的资料都放在这里，首次使用时自动生成模板（全部未确认）。“循环计划”页的“台架配置”按钮可以打开它，改完点“重新加载”或“刷新计划”生效。
 
@@ -234,14 +232,14 @@ CAN 报文步骤的约定：
 
 列顺序、时间格式（数据行 `yy/MM/dd HH:mm:ss`，Info 的开始时间 `yyyy-MM-dd HH:mm:ss`、结束时间 `yyyy/M/d HH:mm:ss`）、GBK 编码和 CRLF 换行与 FigKey 样例一致。`Function` 列取 `Initial`（准备）、`Main`（工作）、`Sleep`（休眠）。温湿度、冷却温度和流量没有接入测量来源，目前全部写 `NaN`。
 
-数据目录默认是 `%LocalAppData%\M57TestPlatform`，设置环境变量 `M57_DATA_DIR` 可以指到别处（隔离的仿真验证用）。循环测试不写结果库、不出 PDF / Excel 报告，记录就是 `TestLog` 目录。
+数据目录默认是 `%LocalAppData%\FigKeyTestSuite`，设置环境变量 `FIGKEY_DATA_DIR` 可以指到别处（隔离的仿真验证用；旧名 `M57_DATA_DIR` 仍兼容）。循环测试不写结果库、不出 PDF / Excel 报告，记录就是 `TestLog` 目录。
 
 ### 仿真验证
 
 仿真模式下没有被测件，CAN / UDS / DBC 的响应按判定表生成合格的数据，用来验证阶段顺序、多轮执行、阶段切换和日志格式。“时间倍率（仅仿真）”把驻留、等待、间隔和序列里的延时同比例缩短，实机运行必须为 1。
 
 ```pwsh
-$env:M57_DATA_DIR = "$env:TEMP\m57-sim"; & "./src/M57.App/bin/Debug/net10.0-windows/FigKey Test Suite.exe" --demo run --script "L243 工作簿.xlsx" --cycle "5P-8397.xlsx" --rounds 2 --timescale 300 --tab 6 --shot shot.png --exit
+$env:FIGKEY_DATA_DIR = "$env:TEMP\figkey-sim"; & "./src/FigKeyTestSuite.App/bin/Debug/net10.0-windows/FigKey Test Suite.exe" --demo run --script "DV 工作簿.xlsx" --cycle "5P-8397.xlsx" --rounds 2 --timescale 300 --tab 6 --shot shot.png --exit
 ```
 
 `--cycle` 加载循环表，`--rounds`、`--interval`、`--timescale` 对应界面上的轮数、默认间隔和时间倍率，`--midshot 秒数` 在运行中先截一张图。
@@ -257,7 +255,7 @@ $env:M57_DATA_DIR = "$env:TEMP\m57-sim"; & "./src/M57.App/bin/Debug/net10.0-wind
 | 以太网打流 | `FKSwitch`（nwswitch_api v3.4.1） | `PC`（上位机本机 iperf3.exe） | 交换机地址格式 `IP/DUT索引`；由交换机的 DUT 口执行 `iperf3 -c`，被测板上的 iperf3 服务端仍由 Agent 启动 |
 
 - 库文件在 `third_party/fengke/`，编译时复制到程序目录的 `fengke/{fkvci,doip,nwswitch}/`。三个库各带一份 Qt 和 `common_api.dll`，版本不同，不能放进同一个目录。
-- 代码在 `src/M57.Core/Comm/Fengke/`：`FkNative`（接口声明）、`FkVciCanAdapter`、`FkDoIpTransport`、`FkSwitchClient`。
+- 代码在 `src/FigKeyTestSuite.Core/Comm/Fengke/`：`FkNative`（接口声明）、`FkVciCanAdapter`、`FkDoIpTransport`、`FkSwitchClient`。
 - 单个打流测试项可以用参数 `tool`（`FKSwitch` / `PC`）和 `switch` 覆盖工程设置。
 - **静态电流采集模块**（`FKCollector`，原有方式为 `SCPI` 电流表）：模块挂在丰柯 CAN 卡的 CAN-FD 总线上，上位机直接解码它的周期报文，不依赖 `bscollector_api.dll`。
   - 报文：CAN ID 0x100 起（第 N 个模块为 0x100 + N），64 字节，每 4 字节一路小端有符号整数；前 32 字节是 8 路电流（µA），后 32 字节是对应的 8 路电压（µV），`0x80000001` 表示该路无效。
@@ -272,7 +270,7 @@ $env:M57_DATA_DIR = "$env:TEMP\m57-sim"; & "./src/M57.App/bin/Debug/net10.0-wind
 
 ### 加载 FigKey 序列
 
-在 **Config → Test Sequence** 中选择 FigKey 的 `.json` 或由 FigKey 导出的 `.xlsx`，然后点击刷新。独立调试可从 **Manual** 加载相同格式。SGM8397 序列使用 L243 DV 产品配置。有休眠阶段的序列可配合现有电源表，在 Work=OFF 时先运行休眠准备，再按测量间隔重复休眠步骤。
+在 **Config → Test Sequence** 中选择 FigKey 的 `.json` 或由 FigKey 导出的 `.xlsx`，然后点击刷新。独立调试可从 **Manual** 加载相同格式。productModel 为原有 LabVIEW 台架型号的序列使用 DV 原始工作簿产品配置。有休眠阶段的序列可配合现有电源表，在 Work=OFF 时先运行休眠准备，再按测量间隔重复休眠步骤。
 
 | 步骤 | 接入方式 |
 | --- | --- |
@@ -332,8 +330,8 @@ PDFsharp 6.5 起改为 AGPL 并带许可证校验，升级前请确认授权。
 - 启用 RSU 后，使用台架配置里的 `cardMapIniPath`、`matrixIniPath` 和 `dmmIniPath` 指向现场核实的映射。原厂示例中的重复 Slot 有多套母线分配，应按现场接线填写每个工位。解析器会拒绝有歧义的矩阵映射。Display Relay 在实机模式下供查看。
 - 工程的 `Instruments` 可配置电源完成查询 `PowerSupplyCompletionQuery`、错误查询 `PowerSupplyErrorQuery` 和开启输出后的电压回读 `PowerSupplyVoltageReadbackQuery`，以及允许偏差 `PowerSupplyVoltageToleranceV`。请使用设备支持的 SCPI 命令。查询值为空时跳过该项确认。
 - 电源与电流表地址支持原有 `IP:端口`（省略端口时使用 `5025`）、标准 VISA 资源名（如 `USB0::…::INSTR`、`TCPIP0::…::INSTR`）和 NI-MAX 中已有的别名（填写 `VISA:别名`，如 `VISA:PSU1`）。使用 VISA 时，本机需安装与应用位数匹配的 VISA 运行库。两栏填写同一资源名或同一个别名时共用一个访问队列。SCPI 指令按仪器型号填写。
-- 操作员登记用于记录报告身份。使用 UDS Level 3 时，由现场提供 `M57_UDS_LEVEL3_KEY`，格式为四个 32 位十六进制数。
-- 使用实机 SSH 步骤时，在工程中填写用户，并按设备认证要求在本机配置 `M57_LABVIEW_SSH_PASSWORD`。SDK 无法安全解析的凭据格式会明确报错。
-- EE／EMC 可使用 Agent。配置 `M57_AGENT_SHARED_SECRET` 时，通信双方须支持基于共享密钥的双向证明。未配置时可连接旧版 Agent，该连接按无鉴权模式运行。DV／PV 跳过 Agent。
+- 操作员登记用于记录报告身份。使用 UDS Level 3 时，由现场提供 `FIGKEY_UDS_LEVEL3_KEY`，格式为四个 32 位十六进制数。
+- 使用实机 SSH 步骤时，在工程中填写用户，并按设备认证要求在本机配置 `FIGKEY_LABVIEW_SSH_PASSWORD`。SDK 无法安全解析的凭据格式会明确报错。
+- EE／EMC 可使用 Agent。配置 `FIGKEY_AGENT_SHARED_SECRET` 时，通信双方须支持基于共享密钥的双向证明。未配置时可连接旧版 Agent，该连接按无鉴权模式运行。DV／PV 跳过 Agent。
 - 原表编辑器保存 `.xlsx` 时先生成同目录临时文件，替换成功后保留 `.bak` 文件。`.xlsm` 可用于加载，编辑器会拒绝覆盖保存，以保留宏。
-- 默认离线验证使用 `dotnet test tests/M57.Core.Tests --filter 'Category!=Hardware'`。标记为 `Hardware` 的用例依赖原生设备或台架。实机验收另行核对仪器型号和接线。
+- 默认离线验证使用 `dotnet test tests/FigKeyTestSuite.Core.Tests --filter 'Category!=Hardware'`。标记为 `Hardware` 的用例依赖原生设备或台架。实机验收另行核对仪器型号和接线。

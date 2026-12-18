@@ -10,7 +10,7 @@ param(
     [ValidateRange(1, 300)][int]$SampleSeconds = 60,
     [ValidateRange(15, 3600)][int]$ShutdownGraceSeconds = 120,
     [ValidateRange(0.1, 100000.0)][double]$MinimumFreeGiB = 10,
-    [string]$OutputRoot = (Join-Path ([IO.Path]::GetTempPath()) 'M57-DV-Soak')
+    [string]$OutputRoot = (Join-Path ([IO.Path]::GetTempPath()) 'FigKey-DV-Soak')
 )
 
 $ErrorActionPreference = 'Stop'
@@ -37,14 +37,14 @@ $launch = [Diagnostics.ProcessStartInfo]::new($exePath)
 $launch.WorkingDirectory = Split-Path -Parent $exePath
 $launch.UseShellExecute = $false
 $launch.WindowStyle = [Diagnostics.ProcessWindowStyle]::Hidden
-$launch.Environment['M57_DATA_DIR'] = $data
+$launch.Environment['FIGKEY_DATA_DIR'] = $data
 $arguments = @('--demo', 'run', '--script', $sequencePath, '--cycle', $powerPath,
     '--rounds', $Rounds.ToString($culture), '--interval', '60', '--timescale', $TimeScale.ToString($culture),
     '--soak-minutes', $DurationMinutes.ToString($culture), '--soak-result', $resultPath, '--exit')
 foreach ($argument in $arguments) { $launch.ArgumentList.Add($argument) }
 
 $inputFiles = @(Get-Item -LiteralPath $exePath, $sequencePath, $powerPath)
-foreach ($name in @('FigKey Test Suite.dll', 'M57.Core.dll')) {
+foreach ($name in @('FigKey Test Suite.dll', 'FigKeyTestSuite.Core.dll')) {
     $path = Join-Path $launch.WorkingDirectory $name
     if (Test-Path -LiteralPath $path -PathType Leaf) { $inputFiles += Get-Item -LiteralPath $path }
 }
@@ -60,11 +60,11 @@ $manifest = [ordered]@{
 $manifest | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath (Join-Path $runRoot 'manifest.json') -Encoding utf8
 Write-Host "Evidence directory: $runRoot"
 
-if (-not ('M57SoakGuiResources' -as [type])) {
+if (-not ('FigKeySoakGuiResources' -as [type])) {
     Add-Type -TypeDefinition @'
 using System;
 using System.Runtime.InteropServices;
-public static class M57SoakGuiResources
+public static class FigKeySoakGuiResources
 {
     [DllImport("user32.dll")]
     public static extern uint GetGuiResources(IntPtr process, uint flags);
@@ -100,8 +100,8 @@ try {
             $process.Refresh()
             $privateMiB = [Math]::Round($process.PrivateMemorySize64 / 1MB, 2)
             $handles = $process.HandleCount
-            $gdi = [M57SoakGuiResources]::GetGuiResources($process.Handle, 0)
-            $userObjects = [M57SoakGuiResources]::GetGuiResources($process.Handle, 1)
+            $gdi = [FigKeySoakGuiResources]::GetGuiResources($process.Handle, 0)
+            $userObjects = [FigKeySoakGuiResources]::GetGuiResources($process.Handle, 1)
             $ui = $null
             if ($process.MainWindowHandle -ne [IntPtr]::Zero) {
                 $ui = $process.Responding

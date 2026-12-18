@@ -1,0 +1,56 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <ItemGroup>
+    <ProjectReference Include="..\FigKeyTestSuite.Core\FigKeyTestSuite.Core.csproj" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <PackageReference Include="CommunityToolkit.Mvvm" Version="8.4.2" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <Content Include="..\..\CHANGELOG.md" Link="CHANGELOG.md">
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </Content>
+    <!-- 软件自带脚本只有 scripts\Demo.xlsx -->
+    <Content Include="scripts\**\*.xlsx">
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </Content>
+    <!-- 默认工程 酷翼CCU.fk 与它引用的台架序列放在同一目录，工程内用相对路径 -->
+    <Content Include="projects\**\*.fk;projects\**\*.xlsx">
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </Content>
+    <!-- 台架配置（酷翼 161 台架包）随软件输出到 profiles\；安装包对 profiles 只在文件不存在时写入 -->
+    <!-- AI 接口（MCP）配套的技能说明（SKILL.md），AI 接口窗口可一键安装到用户的 skills 目录 -->
+    <Content Include="ai\**\*.md">
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </Content>
+    <Content Include="bench\**\*.json">
+      <Link>profiles\%(RecursiveDir)%(Filename)%(Extension)</Link>
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </Content>
+  </ItemGroup>
+
+  <ItemGroup>
+    <Resource Include="Assets\FigKeyLogo.ico" />
+    <Resource Include="Assets\FigKeyLogo.png" />
+  </ItemGroup>
+
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net10.0-windows</TargetFramework>
+    <PlatformTarget>x64</PlatformTarget>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <UseWPF>true</UseWPF>
+    <ApplicationIcon>Assets\FigKeyLogo.ico</ApplicationIcon>
+    <!-- asInvoker：普通用户无需管理员权限即可启动 -->
+    <ApplicationManifest>app.manifest</ApplicationManifest>
+    <AssemblyName>FigKey Test Suite</AssemblyName>
+    <RootNamespace>FigKeyTestSuite.App</RootNamespace>
+    <Product>FigKey Test Suite</Product>
+    <AssemblyTitle>FigKey Test Suite</AssemblyTitle>
+    <Version>1.2.30</Version>
+  </PropertyGroup>
+
+</Project>
